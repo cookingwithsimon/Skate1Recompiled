@@ -53,12 +53,12 @@ To make the intro movies skippable, create an empty `game/data/AllowMovieSkip.tx
 
 To use an SDK checkout elsewhere, configure with `-DREXSDK_DIR=<path>`.
 
-### macOS (Apple Silicon, untested)
+### macOS (Apple Silicon)
 
-The SDK supports macOS on ARM64 through Vulkan on MoltenVK. Nobody has run the
-game on a Mac yet, so expect rendering bugs; reports in the issues are welcome.
-Intel Macs are not supported. Apple Clang is rejected by the SDK, so use
-Homebrew LLVM.
+The SDK supports macOS on ARM64 through Vulkan on MoltenVK. The game boots and
+renders on an M4 Pro (macOS 27, Homebrew LLVM 23), but has seen little play on
+a Mac, so expect rendering bugs; reports in the issues are welcome. Intel Macs
+are not supported. Apple Clang is rejected by the SDK, so use Homebrew LLVM.
 
 ```sh
 brew install llvm cmake ninja python molten-vk vulkan-loader
@@ -75,22 +75,47 @@ python3 tools/extract_iso.py "Skate. (USA).iso" game
 
 # Build the rexglue tool from the SDK on its own: the project can't be
 # configured until codegen has written generated/rexglue.cmake.
+# The linker flags make Homebrew clang link its own libc++ (the system one
+# lacks symbols newer headers use); the sysroot stops it from picking up an
+# older SDK. The game preset below sets both by itself.
+LLVM=/opt/homebrew/opt/llvm
+LDFLAGS_BREW="-L$LLVM/lib/c++ -L$LLVM/lib/unwind -lunwind -Wl,-rpath,$LLVM/lib/c++ -Wl,-rpath,$LLVM/lib/unwind"
 cmake -S third_party/rexglue-sdk -B out/sdk -G Ninja -DCMAKE_BUILD_TYPE=Release \
-  -DCMAKE_C_COMPILER=/opt/homebrew/opt/llvm/bin/clang \
-  -DCMAKE_CXX_COMPILER=/opt/homebrew/opt/llvm/bin/clang++ \
-  -DCMAKE_OSX_ARCHITECTURES=arm64 -DREXGLUE_ENABLE_TRACY=OFF
+  -DCMAKE_C_COMPILER=$LLVM/bin/clang -DCMAKE_CXX_COMPILER=$LLVM/bin/clang++ \
+  -DCMAKE_OSX_ARCHITECTURES=arm64 -DREXGLUE_ENABLE_TRACY=OFF \
+  -DCMAKE_OSX_SYSROOT="$(xcrun --show-sdk-path)" \
+  -DCMAKE_EXE_LINKER_FLAGS="$LDFLAGS_BREW" -DCMAKE_SHARED_LINKER_FLAGS="$LDFLAGS_BREW"
 cmake --build out/sdk --target rexglue
 REXGLUE=third_party/rexglue-sdk/out/mac-arm64/rexglue   # the SDK writes the tool here, not under out/sdk
 "$REXGLUE" codegen skate1_manifest.toml   # answer yes if it asks to write generated files
 
 cmake --preset macos-arm64-relwithdebinfo
 cmake --build out/build/macos-arm64-relwithdebinfo
+
+# Package it as an app (see below).
+tools/make_macos_app.sh --game "$PWD/game"
 ```
 
-The build copies `libMoltenVK.dylib`, the Vulkan loader and a `MoltenVK_icd.json`
-next to the `skate1` binary. Copy `config/skate1.runtime.toml` there as
-`skate1.toml` and put the extracted `game/` folder beside it, or point
-`game_data_root` at it. The `d3d12_*` settings are ignored on macOS.
+`tools/make_macos_app.sh` builds `out/Skate/Skate.app` with the binary, the
+runtime libraries, the GPU plugin and the Vulkan loader/MoltenVK inside, plus
+`out/Skate/skate1.toml` beside it. Double-click `Skate.app` to play. Settings
+and logs (`logs/`) live in the folder that holds the app, so the whole
+`out/Skate` folder can be moved anywhere. Without `--game`, the app looks for
+the extracted `game/` folder next to `Skate.app`. Rerunning the script after a
+rebuild keeps your `skate1.toml`. To give the app an icon, put your own
+`src/skate1.icns` in place (it is not committed). The app links Homebrew's
+LLVM runtime, so it runs on Macs that have Homebrew LLVM installed; it is meant
+to be built by each player from their own game, not shared.
+
+Without the app, `out/build/macos-arm64-relwithdebinfo/skate1` also runs from
+a terminal: copy `config/skate1.runtime.toml` next to it as `skate1.toml` and
+put the extracted `game/` folder beside it, or point `game_data_root` at it.
+The `d3d12_*` settings are ignored on macOS.
+
+If the build can't find SDK commits, check that `third_party/rexglue-sdk`
+points at the fork in `.gitmodules` (`git -C third_party/rexglue-sdk remote -v`);
+if it shows upstream `rexglue/rexglue-sdk`, run
+`git submodule sync third_party/rexglue-sdk` and update it again.
 
 ## SDK
 
@@ -123,7 +148,7 @@ Linux builds of SDL need the X11 development headers, including libXi
 | `config/skate1_functions.toml` | setjmp/longjmp and function boundary overrides |
 | `config/skate1.runtime.toml` | runtime settings to copy next to the exe |
 | `src/` | app shell (portable path handling) |
-| `tools/` | ISO extractor, codegen/build/run loop, missed-function scanners, screenshot and input scripts |
+| `tools/` | ISO extractor, macOS app packager, codegen/build/run loop, missed-function scanners, screenshot and input scripts |
 
 ## Credits
 
