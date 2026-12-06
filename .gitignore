@@ -14,3 +14,7 @@ CMakeUserPresets.json
 
 # Cover-art icon (EA artwork) stays local
 src/skate1.ico
+src/skate1.icns
+
+# macOS Finder metadata
+.DS_Store
