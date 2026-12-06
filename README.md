@@ -9,6 +9,8 @@ statically recompiling the Xbox 360 executable to C++ with
 the Skate 3 PC recompilation. Same approach as Skate2Port.
 
 **No game files are included.** You need your own Xbox 360 copy of skate as an ISO.
+If you don't own the game, used Xbox 360 discs of skate are common in second-hand
+game shops and at flea markets; make the ISO from your own disc.
 Everything derived from the game (extracted files, decrypted image, generated C++)
 is produced locally and is ignored by git.
 
@@ -58,7 +60,15 @@ To use an SDK checkout elsewhere, configure with `-DREXSDK_DIR=<path>`.
 The SDK supports macOS on ARM64 through Vulkan on MoltenVK. The game boots and
 renders on an M4 Pro (macOS 27, Homebrew LLVM 23), but has seen little play on
 a Mac, so expect rendering bugs; reports in the issues are welcome. Intel Macs
-are not supported. Apple Clang is rejected by the SDK, so use Homebrew LLVM.
+are not supported.
+
+Apple Clang (the `clang` from Xcode or the Command Line Tools) is rejected by
+the SDK, so the `brew install` below is required: it installs LLVM's own
+clang, a different compiler from Apple's. Both live on the same Mac without
+conflict. Homebrew installs LLVM "keg-only" in `/opt/homebrew/opt/llvm`, off
+your `PATH`, so `clang` in a terminal stays Apple's; the commands below and
+the macOS CMake preset call Homebrew's by its full path, so no environment
+variables need changing.
 
 ```sh
 brew install llvm cmake ninja python molten-vk vulkan-loader
