@@ -16,6 +16,21 @@ bool Skate1SkipIntroLogoHook(PPCRegister&);
 void Skate1PostFxFlagsHook(PPCRegister&);
 void Skate1UltrawideHudOrthoHook(PPCRegister&, PPCRegister&);
 
+TEST_CASE("Skate1 frame cap keeps its cadence and recovers from late swaps", "[skate1]") {
+  using namespace std::chrono_literals;
+  using skate1::NextFrameDeadline;
+  constexpr auto period = 33333333ns;
+  const auto start = skate1::SwapClock::time_point{} + 1s;
+  auto deadline = NextFrameDeadline({}, start, period);
+  CHECK(deadline == start + period);
+  for (int i = 0; i < 300; ++i)
+    deadline = NextFrameDeadline(deadline, deadline + 500us, period);
+  CHECK(deadline == start + 301 * period);
+  const auto late = deadline + period / 4;
+  CHECK(NextFrameDeadline(deadline, late, period) == late + period);
+  CHECK(NextFrameDeadline(deadline, late + 2s, period) == late + 2s + period);
+}
+
 TEST_CASE("Skate1 half rate requires a matching display and no cap", "[skate1]") {
   CHECK(skate1::CanUseHalfRate(120, true, 0));
   CHECK(skate1::CanUseHalfRate(119.88, true, 0));

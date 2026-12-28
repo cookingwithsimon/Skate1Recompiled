@@ -6,9 +6,11 @@ import argparse
 import ctypes
 from ctypes import wintypes
 import json
+import math
 from pathlib import Path
 import re
 import shutil
+import statistics
 import subprocess
 import tempfile
 import time
@@ -50,6 +52,32 @@ def expected_logos(settings):
     return ["0", "1"] if width >= 1280 or height >= 720 else ["1"]
 
 
+def pacing_summary(swaps):
+    """Measure steady guest swaps, excluding two startup windows."""
+    rows = []
+    for window in swaps[2:]:
+        fields = dict(re.findall(r"(\w+)=(\S+)", window))
+        try:
+            row = {key: float(fields[key]) for key in ("n", "seconds", "median_ms",
+                                                        "p95_ms", "p99_ms")}
+        except (KeyError, ValueError):
+            return None
+        if not all(math.isfinite(value) and value > 0 for value in row.values()):
+            return None
+        rows.append(row)
+    if not rows:
+        return None
+    count = sum(r["n"] for r in rows)
+    seconds = sum(r["seconds"] for r in rows)
+    # The log records quantiles per window. A median of those values cannot
+    # give the percentile over the entire run.
+    return dict(windows=len(rows), average_fps=round(count / seconds, 2),
+                median_window_ms={key: round(statistics.median(r[key] for r in rows), 3)
+                                  for key in ("median_ms", "p95_ms", "p99_ms")},
+                worst_window_p95_ms=max(r["p95_ms"] for r in rows),
+                worst_window_p99_ms=max(r["p99_ms"] for r in rows))
+
+
 def close_window(pid):
     user32 = ctypes.windll.user32
     @ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
@@ -69,10 +97,20 @@ def main():
     parser.add_argument("--profile", choices=PROFILES, default="default")
     parser.add_argument("--backend", choices=["d3d12", "vulkan"], default="d3d12")
     parser.add_argument("--seconds", type=int, default=30)
+    parser.add_argument("--frame-cap", type=int, help="Override the profile's frame cap (0–240)")
+    parser.add_argument("--max-p95-ms", type=float,
+                        help="Fail if any five-second window after warmup exceeds this p95")
     parser.add_argument("--skip-intro", action="store_true")
     parser.add_argument("--playtest", action="store_true", help="Enable a SKATE1_PLAYTEST build")
     parser.add_argument("--seed-run", type=Path, help="Copy saves from a previous portable smoke run")
     args = parser.parse_args()
+    if args.frame_cap is not None and not 0 <= args.frame_cap <= 240:
+        parser.error("--frame-cap must be between 0 and 240")
+    if args.frame_cap and args.profile == "120hz":
+        parser.error("A positive cap disables the 120hz profile's half-rate mode")
+    if args.max_p95_ms is not None and (not math.isfinite(args.max_p95_ms)
+                                        or args.max_p95_ms <= 0 or args.seconds < 20):
+        parser.error("--max-p95-ms needs a positive threshold and at least 20 seconds")
     if not (args.game / "default.xex").is_file() or args.seconds < 10:
         parser.error("Provide an extracted game and at least 10 seconds")
     work = ROOT / "work"
@@ -95,6 +133,8 @@ def main():
     settings.update(PROFILES[args.profile], game_data_root=args.game.resolve().as_posix(),
                     gpu_backend=args.backend, audio_stats=True, skate1_frame_stats=True,
                     skate1_skip_intro_logos=args.skip_intro, mnk_mouse=False)
+    if args.frame_cap is not None:
+        settings["frame_rate_cap"] = args.frame_cap
     config = "".join(f"{key} = {json.dumps(val, ensure_ascii=False)}\n"
                      for key, val in settings.items())
     (run / "skate1.toml").write_text(config, encoding="utf-8")
@@ -118,6 +158,9 @@ def main():
     logs = "\n".join(p.read_text(encoding="utf-8", errors="replace")
                      for p in sorted((run / "logs").glob("*.log")))
     report = summarize(logs)
+    timing = pacing_summary(report["swaps"])
+    report.update(pacing=timing, frame_cap=settings.get("frame_rate_cap", 0),
+                  max_p95_ms=args.max_p95_ms)
     report.update(profile=args.profile, seconds=args.seconds, exited=proc.returncode,
                   expected_logos=expected_logos(settings) if args.skip_intro else [],
                   survived=survived, forced_shutdown=timed_out)
@@ -125,6 +168,8 @@ def main():
                             and report["backend"] == args.backend and report["loaded"]
                             and report["swaps"] and report["audio"] and not report["xma_errors"]
                             and not report["unknown_settings"] and not report["photo_timeouts"]
+                            and (args.max_p95_ms is None or
+                                 (timing and timing["worst_window_p95_ms"] <= args.max_p95_ms))
                             and report["skipped_logos"] == report["expected_logos"])
     (run / "report.json").write_text(json.dumps(report, indent=2))
     print(json.dumps(report, indent=2))

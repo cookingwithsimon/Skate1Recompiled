@@ -22,6 +22,43 @@ Edit `skate1.toml` beside the executable with the game closed. The
 | Adjust controls | Set `left_stick_deadzone_percentage` or `right_stick_deadzone_percentage` to a fraction such as 0.12. Set `hid_rumble_enabled = false` to disable vibration. |
 | Collect diagnostics | Set `audio_stats = true` and `skate1_frame_stats = true`. Record the backend, device, scale, location and steps. Check logs for private paths before sharing. |
 
+## Frame pacing on 29 December 2026
+
+The 30 FPS performance profile now uses a high-resolution waitable timer on
+Windows where available. Small wake-up delays keep the original schedule.
+A delay of at least a quarter frame starts a fresh interval to prevent a
+burst of short frames. The default cap stays at zero.
+
+Each comparison used two 50-second launches with identical settings for that
+backend and fresh portable folders. The runner excluded two startup windows.
+Each row reports the median of seven five-second window percentiles during
+startup and menus. Both builds averaged 30.00 guest swaps per second on each
+backend. These measurements do not include monitor scanout.
+
+| Backend | Previous p95 | Updated p95 | Previous p99 | Updated p99 |
+|---|---:|---:|---:|---:|
+| D3D12 | 46.07 ms | 33.50 ms | 46.92 ms | 33.67 ms |
+| Vulkan | 34.49 ms | 33.50 ms | 34.74 ms | 33.73 ms |
+
+A separate 165-second D3D12 performance run covered Downtown Freeskate,
+pushing, pausing, replay and resuming play. All 30 measured windows met the
+36 ms p95 limit. The worst p95 was 33.98 ms and the run averaged 29.76 FPS
+after warmup. The worst p99 reached 245.01 ms during the transition into
+Downtown. The limiter cannot eliminate loading stalls. The audio diagnostic
+reported zero inserted silence.
+
+To repeat this test, use the following command with either backend.
+
+```bat
+python tools/smoke.py --backend d3d12 --profile performance --skip-intro --seconds 50 --max-p95-ms 36
+```
+
+The optional threshold checks the **worst** five-second p95 after warmup.
+The 36 ms example allows some scheduling variation above the 33.33 ms target.
+Use `--frame-cap 30` with the default profile to test the limiter independently
+of the other performance settings. The report includes raw swap windows, the
+average rate over measured time, median window values and worst p95 and p99.
+
 ## Follow-up checks on 28 December 2026
 
 The full Windows suite passed 242 cases and 2,561 assertions with zero skips.

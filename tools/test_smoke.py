@@ -6,6 +6,21 @@ import smoke
 
 
 class SmokeTests(unittest.TestCase):
+    def test_frame_timing_uses_complete_windows_after_warmup(self):
+        warmup = "n=80 seconds=5.000 fps=16 median_ms=50 p95_ms=120 p99_ms=180"
+        normal = "n=150 seconds=5.000 fps=30 median_ms=33.33 p95_ms=33.5 p99_ms=34"
+        slow = "n=120 seconds=6.000 fps=20 median_ms=48 p95_ms=60 p99_ms=80"
+        result = smoke.pacing_summary([warmup, warmup, normal, slow, normal])
+        self.assertEqual(result["windows"], 3)
+        self.assertEqual(result["average_fps"], 26.25)
+        self.assertEqual(result["median_window_ms"]["p95_ms"], 33.5)
+        self.assertEqual(result["worst_window_p95_ms"], 60)
+        self.assertEqual(result["worst_window_p99_ms"], 80)
+
+    def test_missing_or_incomplete_timing_cannot_pass_a_limit(self):
+        self.assertIsNone(smoke.pacing_summary([]))
+        self.assertIsNone(smoke.pacing_summary(["start", "start", "n=150 seconds=5"]))
+
     def test_hd_bumper_follows_guest_mode(self):
         self.assertEqual(smoke.expected_logos({}), ["0", "1"])
         self.assertEqual(smoke.expected_logos(smoke.PROFILES["wide"]), ["1"])

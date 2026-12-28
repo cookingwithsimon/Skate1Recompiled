@@ -13,11 +13,19 @@
 #include <chrono>
 #include <thread>
 
+#if defined(_WIN32)
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <Windows.h>
+#endif
+
 #include <rex/cvar.h>
 #include <rex/hook.h>
 #include <rex/logging.h>
 
 #include "generated/default/skate1_init.h"
+#include "skate1_pacing.h"
 
 REXCVAR_DEFINE_INT32(frame_rate_cap, 0, "Skate1",
                      "Maximum frames per second (0 = uncapped; Skate ran at 30 on the Xbox 360)")
@@ -28,6 +36,52 @@ REXCVAR_DEFINE_BOOL(skate1_frame_stats, false, "Skate1",
                     "Log guest swap intervals every five seconds");
 
 namespace {
+using skate1::SwapClock;
+
+#if defined(_WIN32)
+// An ordinary Windows sleep may land on the next 15.6 ms timer tick.
+// Keep one dedicated, auto-reset timer per capped render thread.
+class FrameTimer {
+ public:
+  FrameTimer() = default;
+  FrameTimer(const FrameTimer&) = delete;
+  FrameTimer& operator=(const FrameTimer&) = delete;
+  ~FrameTimer() {
+    if (timer_) CloseHandle(timer_);
+  }
+
+  bool Wait(SwapClock::duration duration) {
+    using Ticks = std::chrono::duration<LONGLONG, std::ratio<1, 10000000>>;
+    LARGE_INTEGER due{};
+    due.QuadPart = -std::chrono::duration_cast<Ticks>(duration).count();
+    if (due.QuadPart >= 0) return true;
+    return timer_ && SetWaitableTimer(timer_, &due, 0, nullptr, nullptr, FALSE) &&
+           WaitForSingleObject(timer_, INFINITE) == WAIT_OBJECT_0;
+  }
+
+ private:
+  HANDLE timer_ = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                                         TIMER_MODIFY_STATE | SYNCHRONIZE);
+};
+#endif
+
+void WaitForFrame(SwapClock::time_point deadline) {
+  constexpr auto kSpin = std::chrono::microseconds(350);
+  const auto wake = deadline - kSpin;
+  if (SwapClock::now() < wake) {
+#if defined(_WIN32)
+    thread_local FrameTimer timer;
+    if (!timer.Wait(wake - SwapClock::now()))
+#endif
+      std::this_thread::sleep_until(wake);
+  }
+  while (SwapClock::now() < deadline) {
+#if defined(_WIN32)
+    YieldProcessor();
+#endif
+  }
+}
+
 void RecordSwap() {
   using Clock = std::chrono::steady_clock;
   const auto now = Clock::now();
@@ -59,24 +113,12 @@ REX_HOOK_RAW(sub_82CCBE98) {
   Skate1PlaytestFrame();
 #endif
   const int32_t cap = REXCVAR_GET(frame_rate_cap);
-  thread_local std::chrono::steady_clock::time_point next_frame;
   if (cap > 0) {
-    const auto frame_time =
-        std::chrono::duration_cast<std::chrono::steady_clock::duration>(
-            std::chrono::duration<double>(1.0 / cap));
-    auto now = std::chrono::steady_clock::now();
-    if (now < next_frame) {
-      // Sleep most of the way, then spin the last stretch for an even cadence.
-      constexpr auto kSpin = std::chrono::microseconds(500);
-      if (next_frame - now > kSpin) {
-        std::this_thread::sleep_for(next_frame - now - kSpin);
-      }
-      while (std::chrono::steady_clock::now() < next_frame) {
-      }
-      now = next_frame;
-    }
-    // Late frames do not build up a debt of quick ones.
-    next_frame = std::max(next_frame + frame_time, now + frame_time - frame_time / 4);
+    thread_local SwapClock::time_point next_frame{};
+    const auto period = std::chrono::duration_cast<SwapClock::duration>(
+        std::chrono::duration<double>(1.0 / cap));
+    if (next_frame > SwapClock::now()) WaitForFrame(next_frame);
+    next_frame = skate1::NextFrameDeadline(next_frame, SwapClock::now(), period);
   }
   if (REXCVAR_GET(skate1_frame_stats)) RecordSwap();
   __imp__sub_82CCBE98(ctx, base);
