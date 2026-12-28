@@ -9,6 +9,8 @@
 #include <rex/input/input_system.h>
 #include <rex/runtime.h>
 #include <rex/ui/presenter.h>
+#include <rex/hook.h>
+#include "generated/default/skate1_init.h"
 
 namespace {
 using namespace rex;
@@ -16,6 +18,8 @@ using namespace rex::input;
 namespace fs = std::filesystem;
 using Clock = std::chrono::steady_clock;
 std::atomic<uint16_t> buttons{0};
+std::atomic<bool> request_cover{false};
+std::atomic<bool> awaiting_cover{false};
 fs::path root;
 ui::Presenter* presenter = nullptr;
 
@@ -72,6 +76,10 @@ void Skate1PlaytestFrame() {
   if (!(request >> mask >> duration)) return;
   request.close();
   if (!fs::remove(command, ec)) return;
+  if (mask == 65536) {
+    request_cover.store(true);
+    return;
+  }
   if (mask != 0) {
     buttons.store(static_cast<uint16_t>(mask));
     release = now + std::chrono::milliseconds(std::min(duration, 3000u));
@@ -91,4 +99,44 @@ void Skate1PlaytestFrame() {
   }
   ppm.close();
   if (ppm) fs::rename(root / "frame.tmp", root / "frame.ppm", ec);
+}
+
+// Exercise the magazine path of the guest's photo request in a disposable
+// profile. The normal challenge caller (0x8236B268) also advances career
+// progress. Here we only request an image in an empty cover slot.
+void Skate1TestCover(PPCContext& ctx, uint8_t* base) {
+  if (!request_cover.exchange(false)) return;
+  const auto object = ctx.r3.u32;
+  const uint32_t album = REX_LOAD_U32(0x830FCE9C);
+  if (!album || object != REX_LOAD_U32(0x830FCEA4) ||
+      REX_LOAD_U32(object + 20) || !REX_LOAD_U8(object + 156) ||
+      REX_LOAD_U8(object + 113) || REX_LOAD_U8(object + 114) ||
+      !REX_LOAD_U32(album + 18640) || REX_LOAD_U32(album + 18644)) {
+    REXLOG_WARN("Cover test needs an idle camera and an empty first slot, album {:08X}", album);
+    return;
+  }
+  PPCContext call = ctx;
+  call.r4.u64 = 0;
+  call.r5.u64 = 1;
+  call.r6.u64 = 0;
+  awaiting_cover = true;
+  sub_8232CF68(call, base);
+  REXLOG_INFO("Requested test magazine cover");
+}
+
+REX_HOOK_RAW(sub_8232D9D0) {
+  const auto slot = REX_LOAD_U32(ctx.r3.u32 + 416);
+  __imp__sub_8232D9D0(ctx, base);
+  if (slot != 0 || !awaiting_cover.exchange(false)) return;
+  const auto record = REX_LOAD_U32(0x830FCE9C) + 18640 + 8 * slot;
+  const auto ptr = REX_LOAD_U32(record);
+  const auto size = REX_LOAD_U32(record + 4);
+  REXLOG_INFO("Cover test slot {} size {}", slot, size);
+  if (ptr && size && size <= 76800) {
+    std::ofstream file(root / "cover.tmp", std::ios::binary);
+    file.write(reinterpret_cast<const char*>(REX_RAW_ADDR(ptr)), size);
+    file.close();
+    std::error_code ec;
+    if (file) fs::rename(root / "cover.tmp", root / "cover-0.jpg", ec);
+  }
 }

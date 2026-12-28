@@ -109,7 +109,13 @@ void Skate1ShutdownPhotoReadback() {
   g_idle = true;
 }
 
+#ifdef SKATE1_PLAYTEST
+void Skate1TestCover(PPCContext&, uint8_t*);
+#endif
 REX_HOOK_RAW(sub_8232C4F8) {
+#ifdef SKATE1_PLAYTEST
+  Skate1TestCover(ctx, base);
+#endif
   const uint32_t object = ctx.r3.u32;
   const bool pending = PhotoPending(base, object);
   const Mode mode = g_mode.load(std::memory_order_relaxed);

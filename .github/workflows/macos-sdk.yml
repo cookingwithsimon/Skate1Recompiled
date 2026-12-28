@@ -1,6 +1,5 @@
-# Builds the patched ReXGlue SDK on an Apple Silicon runner. The game itself
-# can't be built in CI (codegen needs the user's own game files), so this only
-# checks that the SDK, runtime and rexglue tool compile and link on macOS.
+# Build and launch a game-free host with the same runtime, graphics plugin
+# and MoltenVK staging rules as the player build.
 #
 # This job is a required check on main, so it runs on every pull request (no
 # path filter): a required check that never starts would block the merge.
@@ -40,24 +39,33 @@ jobs:
           if git submodule status --recursive | grep '^-'; then exit 1; fi
 
       - name: Install toolchain
-        run: brew install llvm ninja molten-vk vulkan-loader
+        run: brew install llvm ninja
 
       - name: Configure
-        run: >
-          cmake -S third_party/rexglue-sdk -B out/sdk -G Ninja
-          -DCMAKE_BUILD_TYPE=Release
-          -DCMAKE_C_COMPILER=/opt/homebrew/opt/llvm/bin/clang
-          -DCMAKE_CXX_COMPILER=/opt/homebrew/opt/llvm/bin/clang++
-          -DCMAKE_OSX_ARCHITECTURES=arm64
-          -DREXGLUE_ENABLE_TRACY=OFF
-          -DREXGLUE_ENABLE_PERF_COUNTERS=OFF
+        run: cmake --preset macos-arm64-release -DREXGLUE_BUILD_TESTS=ON
 
       - name: Build
-        run: cmake --build out/sdk --parallel
+        run: >
+          cmake --build --preset macos-arm64-release --parallel
+          --target rexglue unit_tests photo_readback_test skate1_macos_smoke
+
+      - name: Test integration and bundled runtime
+        timeout-minutes: 5
+        run: |
+          sdk=third_party/rexglue-sdk/out/mac-arm64
+          host=out/build/macos-arm64-release
+          "$sdk/unit_tests" '[skate1],[audio],[input],[bitstream]'
+          "$host/photo_readback_test"
+          grep -q "^gpu_plugin = 'xenos'" "$host/skate1.toml"
+          if grep -q '^d3d12_' "$host/skate1.toml"; then exit 1; fi
+          "$host/skate1_macos_smoke"
+          # A tarball preserves the executable bit and keeps the runtime beside the tool.
+          "$sdk/rexglue" --version
+          tar -czf out/rexglue-macos-arm64.tar.gz -C "$sdk" rexglue librexruntime.dylib
 
       - name: Upload rexglue tool
         uses: actions/upload-artifact@v4
         with:
           name: rexglue-macos-arm64
-          path: out/sdk/**/rexglue
-          if-no-files-found: warn
+          path: out/rexglue-macos-arm64.tar.gz
+          if-no-files-found: error

@@ -126,11 +126,15 @@ index c2f70ba..5c441f2 100644
 +REXCVAR_DECLARE(bool, audio_stats);
  REXCVAR_DECLARE(bool, ffmpeg_verbose);
 diff --git a/include/rex/audio/sdl/sdl_audio_driver.h b/include/rex/audio/sdl/sdl_audio_driver.h
-index 67064f8..600f2cc 100644
+index 67064f8..4a51a08 100644
 --- a/include/rex/audio/sdl/sdl_audio_driver.h
 +++ b/include/rex/audio/sdl/sdl_audio_driver.h
-@@ -13,11 +13,13 @@
+@@ -11,19 +11,47 @@
  
+ #pragma once
+ 
++#include <algorithm>
++#include <cmath>
  #include <condition_variable>
  #include <cstdint>
 +#include <memory>
@@ -143,7 +147,37 @@ index 67064f8..600f2cc 100644
  #include <rex/thread.h>
  
  #include <SDL3/SDL.h>
-@@ -46,6 +48,10 @@ class SDLAudioDriver : public AudioDriver {
+ 
+ namespace rex::audio::sdl {
+ 
++// Aggregate only the post-mix samples sent to SDL. Full-scale samples can
++// indicate clipping, but the output is already clamped at this stage.
++struct OutputLevels {
++  void Add(const float* data, int count) {
++    bool active = false;
++    for (int i = 0; i < count; ++i) {
++      const float magnitude = std::abs(data[i]);
++      peak = std::max(peak, magnitude);
++      sum_squares += double(magnitude) * magnitude;
++      full_scale += magnitude >= 1.0f;
++      active |= magnitude > 0.00001f;
++    }
++    samples += count;
++    active_chunks += active;
++  }
++  double Rms() const { return samples ? std::sqrt(sum_squares / samples) : 0.0; }
++
++  double sum_squares = 0;
++  float peak = 0;
++  uint64_t samples = 0;
++  uint64_t full_scale = 0;
++  uint32_t active_chunks = 0;
++};
++
+ class SDLAudioDriver : public AudioDriver {
+  public:
+   SDLAudioDriver(memory::Memory* memory, rex::thread::Semaphore* semaphore);
+@@ -46,10 +74,15 @@ class SDLAudioDriver : public AudioDriver {
    // number of credits actually released to the guest.
    uint64_t ReleasePacedCredits(uint32_t new_credits);
  
@@ -154,7 +188,12 @@ index 67064f8..600f2cc 100644
    rex::thread::Semaphore* semaphore_ = nullptr;
  
    SDL_AudioStream* sdl_stream_ = nullptr;
-@@ -72,6 +78,9 @@ class SDLAudioDriver : public AudioDriver {
+   bool sdl_initialized_ = false;
++  bool playback_started_ = false;
+   uint8_t sdl_device_channels_ = 0;
+ 
+   static const uint32_t frame_frequency_ = 48000;
+@@ -72,6 +105,9 @@ class SDLAudioDriver : public AudioDriver {
    uint64_t pace_last_ns_ = 0;
    uint64_t pace_deferred_credits_ = 0;
  
@@ -164,6 +203,14 @@ index 67064f8..600f2cc 100644
    // audio_stats window counters - only touched on the SDL audio thread.
    uint64_t stats_window_start_ns_ = 0;
    uint64_t stats_last_callback_ns_ = 0;
+@@ -79,6 +115,7 @@ class SDLAudioDriver : public AudioDriver {
+   uint32_t stats_callbacks_ = 0;
+   uint32_t stats_frames_ = 0;
+   uint32_t stats_silence_chunks_ = 0;
++  OutputLevels stats_levels_;
+   size_t stats_queue_min_ = SIZE_MAX;
+   size_t stats_queue_max_ = 0;
+ };
 diff --git a/include/rex/audio/xma/context.h b/include/rex/audio/xma/context.h
 index 7967390..cac60c7 100644
 --- a/include/rex/audio/xma/context.h
@@ -206,7 +253,7 @@ index 2f6a5a8..3a496c1 100644
  
    Texture* texture_used_first_ = nullptr;
 diff --git a/include/rex/input/input_system.h b/include/rex/input/input_system.h
-index 6563bf3..be3cb02 100644
+index 6563bf3..42eb70e 100644
 --- a/include/rex/input/input_system.h
 +++ b/include/rex/input/input_system.h
 @@ -11,7 +11,12 @@
@@ -222,7 +269,7 @@ index 6563bf3..be3cb02 100644
  #include <vector>
  
  #include <rex/input/device_assignment.h>
-@@ -54,15 +59,40 @@ class InputSystem : public system::IInputSystem {
+@@ -54,19 +59,44 @@ class InputSystem : public system::IInputSystem {
    X_RESULT SetState(uint32_t user_index, X_INPUT_VIBRATION* vibration);
    X_RESULT GetKeystroke(uint32_t user_index, uint32_t flags, X_INPUT_KEYSTROKE* out_keystroke);
  
@@ -264,6 +311,11 @@ index 6563bf3..be3cb02 100644
    std::vector<std::unique_ptr<InputDriver>> drivers_;
    std::function<bool()> active_callback_ = nullptr;
    std::function<void()> menu_chord_callback_ = nullptr;
+-  bool menu_chord_down_ = false;
++  std::bitset<kMaxGuestUsers> menu_chord_down_;
+ 
+   std::unique_ptr<DeviceAssignment> assignment_;
+   ActiveDeviceTracker active_devices_;
 @@ -75,10 +105,16 @@ class InputSystem : public system::IInputSystem {
    // does not renumber pad two.
    std::vector<DeviceInfo> devices_;
@@ -284,6 +336,34 @@ index 6563bf3..be3cb02 100644
 -}  // namespace rex::input
 +}  // namespace rex::input
 \ No newline at end of file
+diff --git a/include/rex/input/sdl/sdl_input_driver.h b/include/rex/input/sdl/sdl_input_driver.h
+index 6981c50..5ba1079 100644
+--- a/include/rex/input/sdl/sdl_input_driver.h
++++ b/include/rex/input/sdl/sdl_input_driver.h
+@@ -75,6 +75,10 @@ class SDLInputDriver final : public InputDriver, public rex::ui::WindowListener
+   void OnLostFocus(rex::ui::UISetupEvent& e) override;
+   void OnGotFocus(rex::ui::UISetupEvent& e) override;
+ 
++  friend struct VirtualGamepadFixture;
++  void InitializeGamepads();
++  void CloseGamepads();
++  static bool SDLCALL WatchEvent(void* userdata, SDL_Event* event);
+   void HandleEvent(const SDL_Event& event);
+   std::unique_lock<std::mutex> DrainAndLock();
+   void ProcessEventLocked(const SDL_Event& event);
+diff --git a/include/rex/stream.h b/include/rex/stream.h
+index 07eb5ea..88169f7 100644
+--- a/include/rex/stream.h
++++ b/include/rex/stream.h
+@@ -42,7 +42,7 @@ class BitStream {
+   // Note: num_bits MUST be in the range 0-57 (inclusive)
+   uint64_t Peek(size_t num_bits);
+   uint64_t Read(size_t num_bits);
+-  bool Write(uint64_t val, size_t num_bits);  // TODO(DrChat): Not tested!
++  bool Write(uint64_t val, size_t num_bits);
+ 
+   size_t Copy(uint8_t* dest_buffer, size_t num_bits);
+ 
 diff --git a/include/rex/system/gpu_plugin.h b/include/rex/system/gpu_plugin.h
 index 453c210..32891d3 100644
 --- a/include/rex/system/gpu_plugin.h
@@ -301,13 +381,16 @@ index 453c210..32891d3 100644
  inline constexpr uint32_t kGpuPluginAbiVersion = 1;
  
 diff --git a/src/audio/audio_system.cpp b/src/audio/audio_system.cpp
-index da8bc38..8702a0e 100644
+index da8bc38..b7dab81 100644
 --- a/src/audio/audio_system.cpp
 +++ b/src/audio/audio_system.cpp
-@@ -153,6 +153,15 @@ void AudioSystem::WorkerThreadMain() {
+@@ -153,9 +153,17 @@ void AudioSystem::WorkerThreadMain() {
    // Main run loop.
    uint32_t diag_pump_count = 0;
    while (worker_running_) {
+-    // These handles signify the number of submitted samples. Once we reach
+-    // 64 samples, we wait until our audio backend releases a semaphore
+-    // (signaling a sample has finished playing)
 +    // Checked every pass, not only when shutdown_event_ is reported: WaitAny
 +    // returns the lowest signaled handle and the event is the last one, so a
 +    // client that always has credits would keep Pause() waiting forever.
@@ -317,10 +400,12 @@ index da8bc38..8702a0e 100644
 +      continue;
 +    }
 +
-     // These handles signify the number of submitted samples. Once we reach
-     // 64 samples, we wait until our audio backend releases a semaphore
-     // (signaling a sample has finished playing)
-@@ -170,12 +179,7 @@ void AudioSystem::WorkerThreadMain() {
++    // Stay interruptible while idle. Sleeping again after WaitAny timed out
++    // used to hide new clients, pause and shutdown for up to another 500 ms.
+     auto result = rex::thread::WaitAny(wait_handles_, rex::countof(wait_handles_), true,
+                                        std::chrono::milliseconds(500));
+     if (result.first == rex::thread::WaitResult::kFailed) {
+@@ -170,17 +178,10 @@ void AudioSystem::WorkerThreadMain() {
      }
  
      if (result.first == thread::WaitResult::kSuccess && result.second == kMaximumClientCount) {
@@ -334,7 +419,30 @@ index da8bc38..8702a0e 100644
        continue;
      }
  
-@@ -260,6 +264,10 @@ void AudioSystem::Shutdown() {
+-    // Number of clients pumped
+-    bool pumped = false;
+     if (result.first == rex::thread::WaitResult::kSuccess) {
+       auto index = result.second;
+ 
+@@ -217,17 +218,6 @@ void AudioSystem::WorkerThreadMain() {
+       } else {
+         REXAPU_DEBUG("AudioWorker: semaphore signaled for client {} but callback is 0", index);
+       }
+-
+-      pumped = true;
+-    }
+-
+-    if (!worker_running_) {
+-      break;
+-    }
+-
+-    if (!pumped) {
+-      SCOPE_profile_cpu_i("apu", "Sleep");
+-      rex::thread::Sleep(std::chrono::milliseconds(500));
+     }
+   }
+   worker_running_ = false;
+@@ -260,6 +250,10 @@ void AudioSystem::Shutdown() {
  
    worker_running_ = false;
    shutdown_event_->Set();
@@ -345,7 +453,7 @@ index da8bc38..8702a0e 100644
    if (worker_thread_) {
      // The worker may be stuck inside a guest callback that is itself blocked on
      // guest objects (e.g. KeWaitForMultipleObjects), so terminating is the last
-@@ -444,7 +452,9 @@ void AudioSystem::Pause() {
+@@ -444,7 +438,9 @@ void AudioSystem::Pause() {
    shutdown_event_->Set();
    pause_fence_.Wait();
  
@@ -356,7 +464,7 @@ index da8bc38..8702a0e 100644
  }
  
  void AudioSystem::Resume() {
-@@ -455,7 +465,9 @@ void AudioSystem::Resume() {
+@@ -455,7 +451,9 @@ void AudioSystem::Resume() {
  
    resume_event_->Set();
  
@@ -368,7 +476,7 @@ index da8bc38..8702a0e 100644
  
  }  // namespace rex::audio
 diff --git a/src/audio/sdl/sdl_audio_driver.cpp b/src/audio/sdl/sdl_audio_driver.cpp
-index 8854319..13786b2 100644
+index 8854319..9f7bcd6 100644
 --- a/src/audio/sdl/sdl_audio_driver.cpp
 +++ b/src/audio/sdl/sdl_audio_driver.cpp
 @@ -20,6 +20,7 @@
@@ -408,21 +516,58 @@ index 8854319..13786b2 100644
      SDL_DestroyAudioStream(sdl_stream_);
      sdl_stream_ = nullptr;
      desired_spec.channels = 2;
-@@ -140,6 +154,13 @@ bool SDLAudioDriver::Initialize() {
+@@ -140,11 +154,17 @@ bool SDLAudioDriver::Initialize() {
                device_name ? device_name : "?", obtained_spec.channels, obtained_spec.freq,
                static_cast<uint32_t>(obtained_spec.format), static_cast<int>(sdl_device_channels_));
  
+-  if (!SDL_ResumeAudioDevice(sdl_device)) {
+-    REXAPU_ERROR("SDL_ResumeAudioDevice() failed: {}", SDL_GetError());
+-    return false;
 +  if (REXCVAR_GET(audio_smooth_credits)) {
 +    smoother_ = std::make_unique<CreditSmoother>(
 +        std::chrono::nanoseconds(uint64_t(channel_samples_) * 1000000000ull / frame_frequency_),
 +        [this](uint32_t credits) { return semaphore_->Release(int(credits), nullptr); });
 +    REXAPU_INFO("audio_smooth_credits: releasing guest audio credits one per frame period");
-+  }
+   }
+ 
++  // SDL opens the stream paused. RegisterClient still holds the guest lock
++  // here, so the worker cannot queue any audio until Initialize returns.
++  playback_started_ = false;
 +
-   if (!SDL_ResumeAudioDevice(sdl_device)) {
-     REXAPU_ERROR("SDL_ResumeAudioDevice() failed: {}", SDL_GetError());
-     return false;
-@@ -197,6 +218,9 @@ void SDLAudioDriver::Shutdown() {
+   // Publish the buffer length the backend chose so the settings UI can show
+   // what "auto" resolves to, only meaningful when no explicit size was
+   // requested (the device otherwise just reflects the request). Queried
+@@ -162,6 +182,11 @@ bool SDLAudioDriver::Initialize() {
+ }
+ 
+ void SDLAudioDriver::SubmitFrame(uint32_t frame_ptr) {
++  if (!sdl_stream_) {
++    // Match the silent driver when the endpoint failed to start.
++    semaphore_->Release(1, nullptr);
++    return;
++  }
+   const auto input_frame = memory_->TranslateVirtual<float*>(frame_ptr);
+   float* output_frame;
+   {
+@@ -190,6 +215,17 @@ void SDLAudioDriver::SubmitFrame(uint32_t frame_ptr) {
+     PROFILE_BUFFER_QUEUE_DEPTH(static_cast<int64_t>(frames_queued_.size()));
+   }
+   frames_available_cv_.notify_one();
++  // SubmitFrame is serialized by AudioSystem. Resume outside frames_mutex_
++  // since the SDL callback itself takes it.
++  if (!playback_started_) {
++    if (!SDL_ResumeAudioStreamDevice(sdl_stream_)) {
++      REXAPU_ERROR("Could not start audio, falling back to silence: {}", SDL_GetError());
++      Shutdown();
++      semaphore_->Release(1, nullptr);
++      return;
++    }
++    playback_started_ = true;
++  }
+ }
+ 
+ void SDLAudioDriver::Shutdown() {
+@@ -197,6 +233,9 @@ void SDLAudioDriver::Shutdown() {
      SDL_DestroyAudioStream(sdl_stream_);
      sdl_stream_ = nullptr;
    }
@@ -432,12 +577,37 @@ index 8854319..13786b2 100644
    if (sdl_initialized_) {
      SDL_QuitSubSystem(SDL_INIT_AUDIO);
      sdl_initialized_ = false;
-@@ -343,13 +367,15 @@ void SDLAudioDriver::SDLCallback(void* userdata, SDL_AudioStream* stream, int ad
+@@ -229,6 +268,15 @@ void SDLAudioDriver::SDLCallback(void* userdata, SDL_AudioStream* stream, int ad
+     return;
+   }
+   const bool stats_enabled = REXCVAR_GET(audio_stats);
++  if (!stats_enabled && driver->stats_window_start_ns_) {
++    // Never count time with diagnostics disabled as a playback gap.
++    driver->stats_window_start_ns_ = driver->stats_last_callback_ns_ = 0;
++    driver->stats_max_callback_gap_ns_ = 0;
++    driver->stats_callbacks_ = driver->stats_frames_ = driver->stats_silence_chunks_ = 0;
++    driver->stats_queue_min_ = SIZE_MAX;
++    driver->stats_queue_max_ = 0;
++    driver->stats_levels_ = {};
++  }
+   if (stats_enabled) {
+     const uint64_t now_ns = AudioNowNs();
+     if (!driver->stats_window_start_ns_) {
+@@ -330,6 +378,7 @@ void SDLAudioDriver::SDLCallback(void* userdata, SDL_AudioStream* stream, int ad
+       credits_released += driver->ReleasePacedCredits(1);
+       if (stats_enabled) {
+         driver->stats_frames_++;
++        driver->stats_levels_.Add(data, sample_count);
+       }
+       additional_amount -= len;
+     }
+@@ -343,17 +392,23 @@ void SDLAudioDriver::SDLCallback(void* userdata, SDL_AudioStream* stream, int ad
        REXAPU_INFO(
            "Audio stats ({:.1f}s): callbacks={} frames={} ({:.1f}/s, real-time={:.1f}/s) "
            "silence_chunks={} queue_depth={}..{} deferred_credits={} allowance={:.1f} "
 -          "max_callback_gap={}ms",
-+          "max_callback_gap={}ms smoothed_pending={} xma_packet_advances={}",
++          "max_callback_gap={}ms smoothed_pending={} xma_packet_advances={} "
++          "active_chunks={} rms={:.6f} peak={:.6f} full_scale_samples={} samples={}",
            window_s, driver->stats_callbacks_, driver->stats_frames_,
            double(driver->stats_frames_) / window_s,
            double(frame_frequency_) / double(channel_samples_), driver->stats_silence_chunks_,
@@ -446,11 +616,18 @@ index 8854319..13786b2 100644
 -          driver->pace_allowance_frames_, driver->stats_max_callback_gap_ns_ / 1000000ull);
 +          driver->pace_allowance_frames_, driver->stats_max_callback_gap_ns_ / 1000000ull,
 +          driver->smoother_ ? driver->smoother_->pending() : 0u,
-+          XmaContext::stream_packet_advances());
++          XmaContext::stream_packet_advances(), driver->stats_levels_.active_chunks,
++          driver->stats_levels_.Rms(), driver->stats_levels_.peak,
++          driver->stats_levels_.full_scale, driver->stats_levels_.samples);
        driver->stats_window_start_ns_ = now_ns;
        driver->stats_callbacks_ = 0;
        driver->stats_frames_ = 0;
-@@ -397,7 +423,7 @@ uint64_t SDLAudioDriver::ReleasePacedCredits(uint32_t new_credits) {
+       driver->stats_silence_chunks_ = 0;
++      driver->stats_levels_ = {};
+       driver->stats_queue_min_ = SIZE_MAX;
+       driver->stats_queue_max_ = 0;
+       driver->stats_max_callback_gap_ns_ = 0;
+@@ -397,7 +452,7 @@ uint64_t SDLAudioDriver::ReleasePacedCredits(uint32_t new_credits) {
      releasable = std::min(releasable, uint64_t(pace_allowance_frames_));
    }
    if (releasable) {
@@ -459,7 +636,7 @@ index 8854319..13786b2 100644
      assert_true(ret);
      if (!ret) {
        return 0;
-@@ -411,4 +437,12 @@ uint64_t SDLAudioDriver::ReleasePacedCredits(uint32_t new_credits) {
+@@ -411,4 +466,12 @@ uint64_t SDLAudioDriver::ReleasePacedCredits(uint32_t new_credits) {
    return releasable;
  }
  
@@ -471,6 +648,26 @@ index 8854319..13786b2 100644
 +  return semaphore_->Release(int(credits), nullptr);
 +}
 +
+ }  // namespace rex::audio::sdl
+diff --git a/src/audio/sdl/sdl_audio_system.cpp b/src/audio/sdl/sdl_audio_system.cpp
+index 68da0cf..718d992 100644
+--- a/src/audio/sdl/sdl_audio_system.cpp
++++ b/src/audio/sdl/sdl_audio_system.cpp
+@@ -45,10 +45,11 @@ X_STATUS SDLAudioSystem::CreateDriver([[maybe_unused]] size_t index,
+ 
+ void SDLAudioSystem::DestroyDriver(AudioDriver* driver) {
+   assert_not_null(driver);
+-  auto sdldriver = dynamic_cast<SDLAudioDriver*>(driver);
+-  assert_not_null(sdldriver);
+-  sdldriver->Shutdown();
+-  delete sdldriver;
++  // RegisterClient substitutes a silent AudioDriver when SDL cannot open.
++  if (auto* sdldriver = dynamic_cast<SDLAudioDriver*>(driver)) {
++    sdldriver->Shutdown();
++  }
++  delete driver;
+ }
+ 
  }  // namespace rex::audio::sdl
 diff --git a/src/audio/xma_context.cpp b/src/audio/xma_context.cpp
 index 7ac353c..85fff8b 100644
@@ -546,6 +743,105 @@ index 7ac353c..85fff8b 100644
      if (old_packets_skip_ > 0) {
        packet_idx =
            GetFramePacketNumberOld(current_input_buffer, current_input_size,
+diff --git a/src/core/bit_stream.cpp b/src/core/bit_stream.cpp
+index 9329c6d..7ccb912 100644
+--- a/src/core/bit_stream.cpp
++++ b/src/core/bit_stream.cpp
+@@ -33,32 +33,16 @@ size_t BitStream::BitsRemaining() {
+ }
+ 
+ uint64_t BitStream::Peek(size_t num_bits) {
+-  // FYI: The reason we can't copy more than 57 bits is:
+-  // 57 = 7 * 8 + 1 - that can only span a maximum of 8 bytes.
+-  // We can't read in 9 bytes (easily), so we limit it.
+   assert_false(num_bits > 57);
+-  assert_false(offset_bits_ + num_bits > size_bits_);
+-
+-  size_t offset_bytes = offset_bits_ >> 3;
+-  size_t rel_offset_bits = offset_bits_ - (offset_bytes << 3);
+-
+-  // offset -->
+-  // ..[junk]..| target bits |....[junk].............
+-  uint64_t bits = *(uint64_t*)(buffer_ + offset_bytes);
+-
+-  // We need the data in little endian.
+-  // TODO: Have a flag specifying endianness of data?
+-  bits = rex::byte_swap(bits);
+-
+-  // Shift right
+-  // .....[junk]........| target bits |
+-  bits >>= 64 - (rel_offset_bits + num_bits);
+-
+-  // AND with mask
+-  // ...................| target bits |
+-  bits &= (1ULL << num_bits) - 1;
+-
+-  return bits;
++  assert_false(num_bits > BitsRemaining());
++  if (!num_bits || num_bits > 57 || num_bits > BitsRemaining()) return 0;
++
++  // Even an unaligned 57-bit field fits into eight bytes. Read only the
++  // bytes spanned by the field so the last byte needs no trailing padding.
++  const size_t end = (offset_bits_ & 7) + num_bits;
++  uint64_t word = 0;
++  std::memcpy(&word, buffer_ + (offset_bits_ >> 3), (end + 7) >> 3);
++  return (rex::byte_swap(word) >> (64 - end)) & ((1ULL << num_bits) - 1);
+ }
+ 
+ uint64_t BitStream::Read(size_t num_bits) {
+@@ -68,40 +52,20 @@ uint64_t BitStream::Read(size_t num_bits) {
+   return val;
+ }
+ 
+-// TODO: This is totally not tested!
+ bool BitStream::Write(uint64_t val, size_t num_bits) {
+-  assert_false(num_bits > 57);
+-  assert_false(offset_bits_ + num_bits >= size_bits_);
+-
+-  size_t offset_bytes = offset_bits_ >> 3;
+-  size_t rel_offset_bits = offset_bits_ - (offset_bytes << 3);
+-
+-  // Construct a mask
+-  uint64_t mask = (1ULL << num_bits) - 1;
+-  mask <<= 64 - (rel_offset_bits + num_bits);
+-  mask = ~mask;
+-
+-  // Shift the value left into position.
+-  val <<= 64 - (rel_offset_bits + num_bits);
+-
+-  // offset ----->
+-  // ....[junk]...| target bits w/ junk |....[junk]......
+-  uint64_t bits = *(uint64_t*)(buffer_ + offset_bytes);
+-
+-  // AND with mask
+-  // ....[junk]...| target bits (0) |........[junk]......
+-  bits &= mask;
+-
+-  // OR with val
+-  // ....[junk]...| target bits (val) |......[junk]......
+-  bits |= val;
+-
+-  // Store into the bitstream.
+-  *(uint64_t*)(buffer_ + offset_bytes) = bits;
+-
+-  // Advance the bitstream forward.
++  if (num_bits > 57 || num_bits > BitsRemaining()) return false;
++  if (!num_bits) return true;
++
++  const size_t end = (offset_bits_ & 7) + num_bits;
++  const size_t bytes = (end + 7) >> 3;
++  const size_t shift = 64 - end;
++  const uint64_t mask = ((1ULL << num_bits) - 1) << shift;
++  uint8_t* dest = buffer_ + (offset_bits_ >> 3);
++  uint64_t word = 0;
++  std::memcpy(&word, dest, bytes);
++  word = rex::byte_swap((rex::byte_swap(word) & ~mask) | ((val << shift) & mask));
++  std::memcpy(dest, &word, bytes);
+   Advance(num_bits);
+-
+   return true;
+ }
+ 
 diff --git a/src/graphics/command_processor.cpp b/src/graphics/command_processor.cpp
 index 7de6c26..bfccca8 100644
 --- a/src/graphics/command_processor.cpp
@@ -777,7 +1073,7 @@ index a276900..bc7a7ae 100644
                          is_cache_miss, should_copy, uint32_t(resolve_key));
    if (should_copy && readback.buffers[read_index] != VK_NULL_HANDLE &&
 diff --git a/src/input/input_system.cpp b/src/input/input_system.cpp
-index bd10093..3e3046f 100644
+index bd10093..37d1173 100644
 --- a/src/input/input_system.cpp
 +++ b/src/input/input_system.cpp
 @@ -31,6 +31,7 @@
@@ -855,7 +1151,7 @@ index bd10093..3e3046f 100644
    auto* driver = DriverForDevice(chosen);
    if (!driver) {
      return X_ERROR_DEVICE_NOT_CONNECTED;
-@@ -292,7 +312,49 @@ X_RESULT InputSystem::GetCapabilities(uint32_t user_index, uint32_t flags,
+@@ -292,7 +312,52 @@ X_RESULT InputSystem::GetCapabilities(uint32_t user_index, uint32_t flags,
    return driver->GetDeviceCapabilities(chosen, flags, out_caps);
  }
  
@@ -876,7 +1172,10 @@ index bd10093..3e3046f 100644
 +    kernel_state->BroadcastNotification(kXNotificationSystemInputDevicesChanged, 0);
 +  }
 +
-+  if (!connected) consumed_buttons_[user_index] = 0;
++  if (!connected) {
++    consumed_buttons_[user_index] = 0;
++    menu_chord_down_.reset(user_index);
++  }
 +}
 +
  X_RESULT InputSystem::GetState(uint32_t user_index, X_INPUT_STATE* out_state) {
@@ -905,7 +1204,7 @@ index bd10093..3e3046f 100644
    SCOPE_profile_cpu_f("hid");
    if (!assignment_) {
      return X_ERROR_DEVICE_NOT_CONNECTED;
-@@ -323,17 +385,26 @@ X_RESULT InputSystem::GetState(uint32_t user_index, X_INPUT_STATE* out_state) {
+@@ -323,17 +388,28 @@ X_RESULT InputSystem::GetState(uint32_t user_index, X_INPUT_STATE* out_state) {
    }
  
    if (!any) {
@@ -928,14 +1227,16 @@ index bd10093..3e3046f 100644
        (static_cast<uint16_t>(merged.gamepad.buttons) & menu_chord_buttons) == menu_chord_buttons;
 -  if (menu_chord_down && !menu_chord_down_ && menu_chord_callback_) {
 -    menu_chord_callback_();
--  }
-+  const bool pressed = menu_chord_down && !menu_chord_down_;
-   menu_chord_down_ = menu_chord_down;
-+  if (pressed && menu_chord_callback_) menu_chord_callback_();
++  if (user_index < kMaxGuestUsers) {
++    const bool pressed = menu_chord_down && !menu_chord_down_.test(user_index);
++    menu_chord_down_.set(user_index, menu_chord_down);
++    if (pressed && menu_chord_callback_) menu_chord_callback_();
+   }
+-  menu_chord_down_ = menu_chord_down;
  
    if (active_callback_ && !active_callback_()) {
      std::memset(&merged.gamepad, 0, sizeof(merged.gamepad));
-@@ -381,8 +452,63 @@ bool InputSystem::GetUiGamepadState(X_INPUT_GAMEPAD* out_gamepad) {
+@@ -381,8 +457,63 @@ bool InputSystem::GetUiGamepadState(X_INPUT_GAMEPAD* out_gamepad) {
    return any;
  }
  
@@ -999,7 +1300,7 @@ index bd10093..3e3046f 100644
    if (!vibration) {
      return X_ERROR_BAD_ARGUMENTS;
    }
-@@ -440,6 +566,8 @@ X_RESULT InputSystem::SetState(uint32_t user_index, X_INPUT_VIBRATION* vibration
+@@ -440,6 +571,8 @@ X_RESULT InputSystem::SetState(uint32_t user_index, X_INPUT_VIBRATION* vibration
  X_RESULT InputSystem::GetKeystroke(uint32_t user_index, uint32_t flags,
                                     X_INPUT_KEYSTROKE* out_keystroke) {
    SCOPE_profile_cpu_f("hid");
@@ -1008,6 +1309,265 @@ index bd10093..3e3046f 100644
    if (!assignment_) {
      return X_ERROR_DEVICE_NOT_CONNECTED;
    }
+diff --git a/src/input/sdl/sdl_input_driver.cpp b/src/input/sdl/sdl_input_driver.cpp
+index ab60fdc..fbf4854 100644
+--- a/src/input/sdl/sdl_input_driver.cpp
++++ b/src/input/sdl/sdl_input_driver.cpp
+@@ -42,7 +42,7 @@ SDLInputDriver::SDLInputDriver(rex::ui::Window* window, size_t window_z_order)
+       controllers_(),
+       controllers_mutex_() {}
+ 
+-SDLInputDriver::~SDLInputDriver() {}
++SDLInputDriver::~SDLInputDriver() { CloseGamepads(); }
+ 
+ X_STATUS SDLInputDriver::Setup() {
+   if (!TestSDLVersion()) {
+@@ -56,75 +56,67 @@ void SDLInputDriver::OnWindowAvailable(rex::ui::Window* window) {
+   if (window && !attached_window_) {
+     attached_window_ = window;
+     window->AddListener(this);
+-    window->app_context().CallInUIThreadSynchronous([this]() {
+-      // Match Xenia's SDL setup: keep SDL from calling timeBeginPeriod(1) and
+-      // weakening the process-wide NT timer resolution requested on startup.
+-      SDL_SetHintWithPriority(SDL_HINT_TIMER_RESOLUTION, "0", SDL_HINT_OVERRIDE);
+-
+-      // Initialize SDL events subsystem
+-      if (!SDL_InitSubSystem(SDL_INIT_EVENTS)) {
+-        REXLOG_ERROR("SDL: Failed to init events subsystem: {}", SDL_GetError());
+-        return;
+-      }
+-      sdl_events_initialized_ = true;
+-      pending_events_.reserve(64);
+-
+-      // With an event watch we will always get notified, even if the event queue
+-      // is full, which can happen if another subsystem does not clear its events.
+-      SDL_AddEventWatch(
+-          [](void* userdata, SDL_Event* event) -> bool {
+-            if (!userdata || !event) {
+-              assert_always();
+-              return false;
+-            }
+-
+-            const auto type = event->type;
+-            if (type < SDL_EVENT_JOYSTICK_AXIS_MOTION || type >= SDL_EVENT_FINGER_DOWN) {
+-              return false;
+-            }
+-
+-            // If another part of rex uses another SDL subsystem that generates
+-            // events, this may seem like a bad idea. They will however not
+-            // subscribe to controller events so we get away with that.
+-            const auto driver = static_cast<SDLInputDriver*>(userdata);
+-            driver->HandleEvent(*event);
+-
+-            return false;
+-          },
+-          this);
+-
+-      // Initialize game controller subsystem
+-      if (!SDL_InitSubSystem(SDL_INIT_GAMEPAD)) {
+-        REXLOG_ERROR("SDL: Failed to init gamecontroller subsystem: {}", SDL_GetError());
+-        return;
+-      }
+-      SDL_Gamepad_initialized_ = true;
+-
+-      // Load custom controller mappings if available. A relative path is
+-      // resolved against the application root rather than the working
+-      // directory, which is undefined when launched from a bundle/Finder.
+-      if (!REXCVAR_GET(hid_mappings_file).empty()) {
+-        std::filesystem::path mappings_path(REXCVAR_GET(hid_mappings_file));
+-        if (mappings_path.is_relative()) {
+-          mappings_path = rex::filesystem::GetAppRootFolder() / mappings_path;
+-        }
+-        if (!std::filesystem::exists(mappings_path)) {
+-          REXLOG_WARN("SDL GameControllerDB: file '{}' does not exist.",
+-                      mappings_path.string());
+-        } else {
+-          auto mappings_result =
+-              SDL_AddGamepadMappingsFromFile(mappings_path.string().c_str());
+-          if (mappings_result < 0) {
+-            REXLOG_ERROR("SDL GameControllerDB: error loading file '{}': {}.",
+-                         mappings_path.string(), mappings_result);
+-          } else {
+-            REXLOG_INFO("SDL GameControllerDB: loaded {} mappings.", mappings_result);
+-          }
+-        }
++    window->app_context().CallInUIThreadSynchronous([this]() { InitializeGamepads(); });
++  }
++}
++
++bool SDLCALL SDLInputDriver::WatchEvent(void* userdata, SDL_Event* event) {
++  if (event->type >= SDL_EVENT_JOYSTICK_AXIS_MOTION && event->type < SDL_EVENT_FINGER_DOWN) {
++    static_cast<SDLInputDriver*>(userdata)->HandleEvent(*event);
++  }
++  return true;
++}
++
++void SDLInputDriver::InitializeGamepads() {
++  // Match Xenia's SDL setup: keep SDL from calling timeBeginPeriod(1) and
++  // weakening the process-wide NT timer resolution requested on startup.
++  SDL_SetHintWithPriority(SDL_HINT_TIMER_RESOLUTION, "0", SDL_HINT_OVERRIDE);
++
++  // Initialize SDL events subsystem
++  if (!SDL_InitSubSystem(SDL_INIT_EVENTS)) {
++    REXLOG_ERROR("SDL: Failed to init events subsystem: {}", SDL_GetError());
++    return;
++  }
++  sdl_events_initialized_ = true;
++  pending_events_.reserve(64);
++
++  // With an event watch we will always get notified, even if the event queue
++  // is full, which can happen if another subsystem does not clear its events.
++  if (!SDL_AddEventWatch(WatchEvent, this)) {
++    REXLOG_ERROR("SDL: Failed to watch controller events: {}", SDL_GetError());
++    return;
++  }
++
++  // Initialize game controller subsystem
++  if (!SDL_InitSubSystem(SDL_INIT_GAMEPAD)) {
++    REXLOG_ERROR("SDL: Failed to init gamecontroller subsystem: {}", SDL_GetError());
++    return;
++  }
++  SDL_Gamepad_initialized_ = true;
++
++  // Load custom controller mappings if available. A relative path is
++  // resolved against the application root rather than the working
++  // directory, which is undefined when launched from a bundle/Finder.
++  if (!REXCVAR_GET(hid_mappings_file).empty()) {
++    std::filesystem::path mappings_path(REXCVAR_GET(hid_mappings_file));
++    if (mappings_path.is_relative()) {
++      mappings_path = rex::filesystem::GetAppRootFolder() / mappings_path;
++    }
++    if (!std::filesystem::exists(mappings_path)) {
++      REXLOG_WARN("SDL GameControllerDB: file '{}' does not exist.",
++                  mappings_path.string());
++    } else {
++      auto mappings_result =
++          SDL_AddGamepadMappingsFromFile(mappings_path.string().c_str());
++      if (mappings_result < 0) {
++        REXLOG_ERROR("SDL GameControllerDB: error loading file '{}': {}.",
++                     mappings_path.string(), mappings_result);
++      } else {
++        REXLOG_INFO("SDL GameControllerDB: loaded {} mappings.", mappings_result);
+       }
+-      REXLOG_INFO("SDL input driver initialized successfully");
+-    });
++    }
+   }
++  REXLOG_INFO("SDL input driver initialized successfully");
+ }
+ 
+ void SDLInputDriver::OnClosing(rex::ui::UIEvent&) {
+@@ -134,23 +126,36 @@ void SDLInputDriver::OnClosing(rex::ui::UIEvent&) {
+       attached_window_->app_context().CallInUIThreadSynchronous(
+           [this]() { attached_window_->app_context().ExecutePendingFunctionsFromUIThread(); });
+     }
+-    for (auto& controller : controllers_) {
+-      StopRumbleLocked(controller);
+-      SDL_CloseGamepad(controller.sdl);
+-    }
+-    controllers_.clear();
+-    if (SDL_Gamepad_initialized_) {
+-      SDL_QuitSubSystem(SDL_INIT_GAMEPAD);
+-      SDL_Gamepad_initialized_ = false;
+-    }
+-    if (sdl_events_initialized_) {
+-      SDL_QuitSubSystem(SDL_INIT_EVENTS);
+-      sdl_events_initialized_ = false;
+-    }
++    CloseGamepads();
+     attached_window_ = nullptr;
+   }
+ }
+ 
++void SDLInputDriver::CloseGamepads() {
++  if (!sdl_events_initialized_) return;
++  // Other SDL subsystems can outlive this driver. Never leave a dangling
++  // pointer in their event watch list, even on partial initialization.
++  SDL_RemoveEventWatch(WatchEvent, this);
++  std::lock_guard lock(controllers_mutex_);
++  {
++    std::lock_guard events(event_queue_mutex_);
++    pending_events_.clear();
++  }
++  for (auto& controller : controllers_) {
++    StopRumbleLocked(controller);
++    SDL_CloseGamepad(controller.sdl);
++  }
++  controllers_.clear();
++  if (SDL_Gamepad_initialized_) {
++    SDL_QuitSubSystem(SDL_INIT_GAMEPAD);
++    SDL_Gamepad_initialized_ = false;
++  }
++  if (sdl_events_initialized_) {
++    SDL_QuitSubSystem(SDL_INIT_EVENTS);
++    sdl_events_initialized_ = false;
++  }
++}
++
+ void SDLInputDriver::OnLostFocus(rex::ui::UISetupEvent&) {}
+ 
+ void SDLInputDriver::OnGotFocus(rex::ui::UISetupEvent&) {}
+@@ -462,12 +467,14 @@ void SDLInputDriver::HandleEvent(const SDL_Event& event) {
+ }
+ 
+ std::unique_lock<std::mutex> SDLInputDriver::DrainAndLock() {
++  // UI and guest polls must process batches in queue order. The SDL event
++  // watch takes only event_queue_mutex_, never controllers_mutex_.
++  std::unique_lock<std::mutex> guard(controllers_mutex_);
+   std::vector<SDL_Event> events;
+   {
+     std::lock_guard<std::mutex> guard(event_queue_mutex_);
+     events.swap(pending_events_);
+   }
+-  std::unique_lock<std::mutex> guard(controllers_mutex_);
+   for (const auto& event : events) {
+     ProcessEventLocked(event);
+   }
+@@ -501,9 +508,11 @@ void SDLInputDriver::StopRumbleLocked(ControllerState& state) {
+ }
+ 
+ void SDLInputDriver::OnControllerDeviceAddedLocked(const SDL_Event& event) {
++  if (GetControllerIndexFromInstanceID(event.gdevice.which)) return;
+   const auto controller = SDL_OpenGamepad(event.gdevice.which);
+   if (!controller) {
+-    assert_always();
++    // The device may already be gone when we drain its arrival event.
++    REXLOG_DEBUG("SDL: Unable to open gamepad {}: {}", event.gdevice.which, SDL_GetError());
+     return;
+   }
+   REXLOG_INFO(
+@@ -730,6 +739,8 @@ void SDLInputDriver::UpdateXCapabilities(ControllerState& state) {
+ }
+ 
+ void SDLInputDriver::QueueControllerUpdate() {
++  // A headless caller can pump SDL directly on its own thread.
++  if (!attached_window_) return;
+   // Pump SDL events to ensure controller state is up to date.
+   bool is_queued = false;
+   sdl_pumpevents_queued_.compare_exchange_strong(is_queued, true);
+diff --git a/src/input/xinput/xinput_input_driver.cpp b/src/input/xinput/xinput_input_driver.cpp
+index a6a1da9..d2db875 100644
+--- a/src/input/xinput/xinput_input_driver.cpp
++++ b/src/input/xinput/xinput_input_driver.cpp
+@@ -42,7 +42,8 @@ bool SlotForDevice(rex::input::DeviceId id, uint32_t* out_slot) {
+ 
+ // Querying an empty slot costs milliseconds, so back off after a miss.
+ constexpr uint64_t SKIP_INVALID_CONTROLLER_TIME = 1100;
+-uint64_t last_invalid_time[kXinputSlotCount];
++// Host UI and guest polling share this cache.
++std::atomic<uint64_t> last_invalid_time[kXinputSlotCount]{};
+ 
+ DWORD should_skip(uint32_t user_index) {
+   uint64_t time = last_invalid_time[user_index];
+@@ -52,7 +53,7 @@ DWORD should_skip(uint32_t user_index) {
+     if (deltatime < SKIP_INVALID_CONTROLLER_TIME) {
+       return ERROR_DEVICE_NOT_CONNECTED;
+     }
+-    last_invalid_time[user_index] = 0;
++    last_invalid_time[user_index].compare_exchange_strong(time, 0);
+   }
+   return 0;
+ }
 diff --git a/src/kernel/xam/xam_ui.cpp b/src/kernel/xam/xam_ui.cpp
 index b06eec6..87c4940 100644
 --- a/src/kernel/xam/xam_ui.cpp
@@ -1102,11 +1662,14 @@ index 754fa13..81b0605 100644
  
  // Plugin binaries follow the SDK's per-config postfix convention; this TU is
 diff --git a/tests/unit/CMakeLists.txt b/tests/unit/CMakeLists.txt
-index 7bd264b..0e9562a 100644
+index 7bd264b..6a8b261 100644
 --- a/tests/unit/CMakeLists.txt
 +++ b/tests/unit/CMakeLists.txt
-@@ -2,6 +2,9 @@
+@@ -1,7 +1,12 @@
+ # Unit Tests for ReXGlue core components
  
++target_sources(rexinput PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/input/virtual_gamepad.cpp)
++
  add_executable(unit_tests
      test_memory.cpp
 +    audio/audio_system_test.cpp
@@ -1115,15 +1678,16 @@ index 7bd264b..0e9562a 100644
      memory/heap_allocation_test.cpp
      kernel/object_table_test.cpp
      core/cvar_test.cpp
-@@ -16,6 +19,7 @@ add_executable(unit_tests
+@@ -16,6 +21,8 @@ add_executable(unit_tests
      system/achievement_manager_test.cpp
      system/function_dispatcher_test.cpp
      input/input_assignment_test.cpp
 +    input/input_system_test.cpp
++    input/sdl_hotplug_test.cpp
      codegen/codegen_writer_test.cpp
      codegen/output_partition_test.cpp
      codegen/output_stamp_test.cpp
-@@ -30,9 +34,11 @@ target_include_directories(unit_tests PRIVATE
+@@ -30,9 +37,11 @@ target_include_directories(unit_tests PRIVATE
      ${PROJECT_SOURCE_DIR}/include
      ${PROJECT_SOURCE_DIR}/src
      ${CMAKE_CURRENT_SOURCE_DIR}
@@ -1137,10 +1701,10 @@ index 7bd264b..0e9562a 100644
      Catch2::Catch2WithMain
 diff --git a/tests/unit/audio/audio_system_test.cpp b/tests/unit/audio/audio_system_test.cpp
 new file mode 100644
-index 0000000..35d858e
+index 0000000..0b8f9d5
 --- /dev/null
 +++ b/tests/unit/audio/audio_system_test.cpp
-@@ -0,0 +1,94 @@
+@@ -0,0 +1,126 @@
 +/**
 + * @file        tests/unit/audio/audio_system_test.cpp
 + * @brief       Pausing and stopping the audio worker
@@ -1157,6 +1721,7 @@ index 0000000..35d858e
 +#include <thread>
 +
 +#include <rex/audio/nop/nop_audio_system.h>
++#include <rex/audio/sdl/sdl_audio_system.h>
 +#include <rex/audio/xma/decoder.h>
 +#include <rex/system/export_resolver.h>
 +#include <rex/system/function_dispatcher.h>
@@ -1167,6 +1732,7 @@ index 0000000..35d858e
 +namespace {
 +
 +using namespace std::chrono_literals;
++using rex::X_STATUS;
 +
 +// Runs the worker loop on a plain thread, with a first client that always has
 +// credits: the handle WaitAny reports before the shutdown event, every time.
@@ -1235,13 +1801,42 @@ index 0000000..35d858e
 +  }
 +  CHECK(exited);
 +}
-\ No newline at end of file
++
++TEST_CASE("AudioSystem: idle timeout leaves the worker interruptible", "[audio][worker]") {
++  rex::runtime::ExportResolver resolver;
++  rex::runtime::FunctionDispatcher dispatcher(&rex::testing::GetTestMemory(), &resolver);
++  BusyAudioSystem system(&dispatcher);
++  REQUIRE(PauseReturns(system));
++  system.StopBeingBusy();
++  system.Resume();
++  // In the old loop 500..1000 ms after going idle was an uninterruptible
++  // sleep. Give the worker ample time to handle a wakeup in that interval.
++  std::this_thread::sleep_for(620ms);
++  system.Shutdown();
++  CHECK(system.WorkerExited(250ms));
++}
++
++TEST_CASE("AudioSystem: failed device open can unregister the silent client", "[audio][sdl]") {
++  class FailedOpen : public rex::audio::sdl::SDLAudioSystem {
++   public:
++    using SDLAudioSystem::SDLAudioSystem;
++    X_STATUS CreateDriver(size_t, rex::thread::Semaphore*, rex::audio::AudioDriver**) override {
++      return X_STATUS_UNSUCCESSFUL;
++    }
++  };
++  rex::runtime::ExportResolver resolver;
++  rex::runtime::FunctionDispatcher dispatcher(&rex::testing::GetTestMemory(), &resolver);
++  FailedOpen system(&dispatcher);
++  size_t slot = 0;
++  REQUIRE(system.RegisterClient(0, 0, &slot) == X_STATUS_SUCCESS);
++  system.UnregisterClient(slot);
++}
 diff --git a/tests/unit/audio/credit_smoother_test.cpp b/tests/unit/audio/credit_smoother_test.cpp
 new file mode 100644
-index 0000000..b50cac5
+index 0000000..46df9a8
 --- /dev/null
 +++ b/tests/unit/audio/credit_smoother_test.cpp
-@@ -0,0 +1,157 @@
+@@ -0,0 +1,181 @@
 +/**
 + * @file        tests/unit/audio/credit_smoother_test.cpp
 + * @brief       Paced release of audio credits, alone and in the SDL driver
@@ -1272,6 +1867,12 @@ index 0000000..b50cac5
 +using namespace std::chrono_literals;
 +using Clock = std::chrono::steady_clock;
 +using rex::audio::CreditSmoother;
++
++class TestAudioDriver : public rex::audio::sdl::SDLAudioDriver {
++ public:
++  using SDLAudioDriver::SDLAudioDriver;
++  bool started() const { return playback_started_; }
++};
 +
 +// Records what a smoother releases.
 +struct Releases {
@@ -1376,12 +1977,14 @@ index 0000000..b50cac5
 +  int credits = 0;
 +  bool initialized = false;
 +  {
-+    rex::audio::sdl::SDLAudioDriver driver(&memory, semaphore.get());
++    TestAudioDriver driver(&memory, semaphore.get());
 +    initialized = driver.Initialize();
 +    if (initialized) {
++      CHECK_FALSE(driver.started());
 +      for (int i = 0; i < kFrames; ++i) {
 +        driver.SubmitFrame(frame_ptr);
 +      }
++      CHECK(driver.started());
 +      while (credits < kFrames && rex::thread::Wait(semaphore.get(), false, 5000ms) ==
 +                                      rex::thread::WaitResult::kSuccess) {
 +        ++credits;
@@ -1398,6 +2001,22 @@ index 0000000..b50cac5
 +  REQUIRE(rex::cvar::SetFlagByName("audio_force_stereo", "false"));
 +  REQUIRE(initialized);
 +  CHECK(credits == kFrames);
++}
++
++TEST_CASE("SDLAudioDriver: output statistics distinguish silence from full scale",
++          "[audio][sdl]") {
++  rex::audio::sdl::OutputLevels levels;
++  CHECK(levels.Rms() == 0.0);
++  const float silence[] = {0.0f, 0.0f};
++  levels.Add(silence, 2);
++  CHECK(levels.active_chunks == 0);
++  const float pulse[] = {-1.0f, 0.0f};
++  levels.Add(pulse, 2);
++  CHECK(levels.samples == 4);
++  CHECK(levels.active_chunks == 1);
++  CHECK(levels.peak == 1.0f);
++  CHECK(levels.Rms() == 0.5);
++  CHECK(levels.full_scale == 1);
 +}
 diff --git a/tests/unit/audio/xma_context_test.cpp b/tests/unit/audio/xma_context_test.cpp
 new file mode 100644
@@ -1560,12 +2179,111 @@ index d97edb5..99a2cfd 100644
 +  CHECK(content.find(R"(has\ space.toml)") != std::string::npos);
 +  CHECK(content.find(R"(hash\#.toml)") != std::string::npos);
  }
+diff --git a/tests/unit/core/stream_test.cpp b/tests/unit/core/stream_test.cpp
+index 9929507..04304ee 100644
+--- a/tests/unit/core/stream_test.cpp
++++ b/tests/unit/core/stream_test.cpp
+@@ -288,14 +288,9 @@ TEST_CASE("BitStream Read crossing byte boundary", "[stream][bitstream]") {
+ 
+ // =============================================================================
+ // BitStream Write Tests
+-// NOTE: BitStream::Write is marked "TODO: This is totally not tested!" in source.
+-// It has a bug: doesn't byte-swap when storing, but Read expects big-endian.
+-// These tests are skipped until Write is fixed.
+ // =============================================================================
+ 
+-TEST_CASE("BitStream Write byte-aligned", "[stream][bitstream][!mayfail]") {
+-  SKIP("BitStream::Write is broken - doesn't byte-swap on store");
+-
++TEST_CASE("BitStream Write byte-aligned", "[stream][bitstream]") {
+   std::array<uint8_t, 16> buffer{};
+   BitStream stream(buffer.data(), buffer.size() * 8);
+ 
+@@ -306,9 +301,7 @@ TEST_CASE("BitStream Write byte-aligned", "[stream][bitstream][!mayfail]") {
+   CHECK(stream.Read(8) == 0xAB);
+ }
+ 
+-TEST_CASE("BitStream Write 16-bit value", "[stream][bitstream][!mayfail]") {
+-  SKIP("BitStream::Write is broken - doesn't byte-swap on store");
+-
++TEST_CASE("BitStream Write 16-bit value", "[stream][bitstream]") {
+   std::array<uint8_t, 16> buffer{};
+   BitStream stream(buffer.data(), buffer.size() * 8);
+ 
+@@ -318,9 +311,7 @@ TEST_CASE("BitStream Write 16-bit value", "[stream][bitstream][!mayfail]") {
+   CHECK(stream.Read(16) == 0x1234);
+ }
+ 
+-TEST_CASE("BitStream Write non-byte-aligned", "[stream][bitstream][!mayfail]") {
+-  SKIP("BitStream::Write is broken - doesn't byte-swap on store");
+-
++TEST_CASE("BitStream Write non-byte-aligned", "[stream][bitstream]") {
+   std::array<uint8_t, 16> buffer{};
+   BitStream stream(buffer.data(), buffer.size() * 8);
+ 
+@@ -332,9 +323,7 @@ TEST_CASE("BitStream Write non-byte-aligned", "[stream][bitstream][!mayfail]") {
+   CHECK(stream.Read(8) == 0xAB);
+ }
+ 
+-TEST_CASE("BitStream Write preserves surrounding bits", "[stream][bitstream][!mayfail]") {
+-  SKIP("BitStream::Write is broken - doesn't byte-swap on store");
+-
++TEST_CASE("BitStream Write preserves surrounding bits", "[stream][bitstream]") {
+   std::array<uint8_t, 16> buffer = {0xFF, 0xFF, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00};
+   BitStream stream(buffer.data(), buffer.size() * 8);
+ 
+@@ -351,6 +340,45 @@ TEST_CASE("BitStream Write preserves surrounding bits", "[stream][bitstream][!ma
+ // BitStream Edge Cases
+ // =============================================================================
+ 
++TEST_CASE("BitStream writes exact tail and ignores excess input bits", "[stream][bitstream]") {
++  std::array<uint8_t, 2> bytes{0x80, 0x03};
++  BitStream stream(bytes.data(), 14);
++  stream.Advance(5);
++  REQUIRE(stream.Write(0xFFFF, 9));
++  CHECK(bytes[0] == 0x87);
++  CHECK(bytes[1] == 0xFF);
++  CHECK(stream.Write(0, 0));
++  CHECK_FALSE(stream.Write(1, 1));
++  CHECK(stream.offset_bits() == 14);
++  stream.SetOffset(5);
++  CHECK(stream.Read(9) == 0x1FF);
++}
++
++TEST_CASE("BitStream writes unaligned fields in network byte order", "[stream][bitstream]") {
++  for (size_t start = 0; start < 8; ++start) {
++    for (size_t width = 0; width <= 57; ++width) {
++      std::array<uint8_t, 8> bytes{};
++      bytes.fill(0xA5);
++      auto expected = bytes;
++      const uint64_t value = 0x79ABCDEF12345678ULL;
++      for (size_t i = 0; i < width; ++i) {
++        const auto bit = start + i;
++        const auto mask = uint8_t(0x80 >> (bit % 8));
++        if ((value >> (width - 1 - i)) & 1)
++          expected[bit / 8] |= mask;
++        else
++          expected[bit / 8] &= ~mask;
++      }
++      BitStream stream(bytes.data(), start + width);
++      stream.SetOffset(start);
++      REQUIRE(stream.Write(value, width));
++      CHECK(bytes == expected);
++      stream.SetOffset(start);
++      CHECK(stream.Read(width) == (value & ((1ULL << width) - 1)));
++    }
++  }
++}
++
+ TEST_CASE("BitStream Read zero bits returns zero", "[stream][bitstream]") {
+   std::array<uint8_t, 16> buffer = {0xFF, 0xFF, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00};
+   BitStream stream(buffer.data(), buffer.size() * 8);
 diff --git a/tests/unit/input/input_system_test.cpp b/tests/unit/input/input_system_test.cpp
 new file mode 100644
-index 0000000..48fca15
+index 0000000..9aca696
 --- /dev/null
 +++ b/tests/unit/input/input_system_test.cpp
-@@ -0,0 +1,255 @@
+@@ -0,0 +1,277 @@
 +#include <catch2/catch_test_macros.hpp>
 +
 +#include <cstdint>
@@ -1821,6 +2539,231 @@ index 0000000..48fca15
 +
 +  REXCVAR_SET(hid_rumble_enabled, saved);
 +}
++
++TEST_CASE("InputSystem chord is edge triggered independently for each user", "[input]") {
++  FakeDriver* driver = nullptr;
++  auto system = SystemWithDriver(&driver);
++  driver->Add(2);
++  const auto chord = rex::input::X_INPUT_GAMEPAD_RIGHT_SHOULDER | rex::input::X_INPUT_GAMEPAD_START;
++  int presses = 0;
++  system->SetMenuChordCallback([&] { ++presses; });
++  driver->SetButtons(1, chord);
++  X_INPUT_STATE state{};
++  for (int i = 0; i < 3; ++i) {
++    REQUIRE(system->GetState(0, &state) == X_ERROR_SUCCESS);
++    REQUIRE(system->GetState(1, &state) == X_ERROR_SUCCESS);
++  }
++  CHECK(presses == 1);
++  driver->Disconnect();
++  REQUIRE(system->GetState(0, &state) == X_ERROR_DEVICE_NOT_CONNECTED);
++  driver->Add(3);
++  driver->SetButtons(3, chord);
++  REQUIRE(system->GetState(0, &state) == X_ERROR_SUCCESS);
++  CHECK(presses == 2);
++}
+diff --git a/tests/unit/input/sdl_hotplug_test.cpp b/tests/unit/input/sdl_hotplug_test.cpp
+new file mode 100644
+index 0000000..a15d956
+--- /dev/null
++++ b/tests/unit/input/sdl_hotplug_test.cpp
+@@ -0,0 +1,81 @@
++#include "virtual_gamepad.h"
++
++#include <catch2/catch_test_macros.hpp>
++#include <rex/input/device_assignment.h>
++#include <rex/input/input_system.h>
++#include <rex/input/sdl/sdl_input_driver.h>
++
++using rex::X_RESULT;
++using namespace rex::input;
++
++TEST_CASE("SDL hotplug while rumbling and dialog input suppression", "[input][sdl]") {
++  InputSystem system(nullptr);
++  auto driver = std::make_unique<sdl::SDLInputDriver>(nullptr, 0);
++  auto* backend = driver.get();
++  system.AddDriver(std::move(driver));
++  system.SetDeviceAssignment(std::make_unique<SlotAssignment>());
++  sdl::VirtualGamepadFixture pad;
++  REQUIRE(pad.Initialize(*backend));
++  if (pad.HasExistingPads()) SKIP("Leave physical controllers untouched");
++
++  X_INPUT_STATE state{};
++  REQUIRE(system.GetState(0, &state) == X_ERROR_DEVICE_NOT_CONNECTED);
++  // Device can disappear before the guest polls its arrival.
++  REQUIRE(pad.Attach());
++  REQUIRE(pad.Detach());
++  REQUIRE(system.GetState(0, &state) == X_ERROR_DEVICE_NOT_CONNECTED);
++
++  REQUIRE(pad.Attach());
++  REQUIRE(system.GetState(0, &state) == X_ERROR_SUCCESS);
++  std::vector<DeviceInfo> devices;
++  backend->EnumerateDevices(devices);
++  REQUIRE(devices.size() == 1);
++  REQUIRE(pad.Press(true));
++  REQUIRE(system.GetState(0, &state) == X_ERROR_SUCCESS);
++  CHECK(state.gamepad.buttons == X_INPUT_GAMEPAD_A);
++  system.AddUIInputBlocker();
++  REQUIRE(system.GetState(0, &state) == X_ERROR_SUCCESS);
++  CHECK(state.gamepad.buttons == 0);
++  X_INPUT_GAMEPAD ui{};
++  REQUIRE(system.GetUiGamepadState(&ui));
++  CHECK(ui.buttons == X_INPUT_GAMEPAD_A);
++  system.RemoveUIInputBlocker();
++  REQUIRE(system.GetState(0, &state) == X_ERROR_SUCCESS);
++  CHECK(state.gamepad.buttons == 0);
++  REQUIRE(pad.Press(false));
++  REQUIRE(system.GetState(0, &state) == X_ERROR_SUCCESS);
++  REQUIRE(pad.Press(true));
++  REQUIRE(system.GetState(0, &state) == X_ERROR_SUCCESS);
++  CHECK(state.gamepad.buttons == X_INPUT_GAMEPAD_A);
++
++  system.SetActiveCallback([] { return false; });
++  REQUIRE(system.GetState(0, &state) == X_ERROR_SUCCESS);
++  CHECK(state.gamepad.buttons == 0);
++  REQUIRE(system.GetUiGamepadState(&ui));
++  CHECK(ui.buttons == X_INPUT_GAMEPAD_A);
++  system.SetActiveCallback([] { return true; });
++  REQUIRE(system.GetState(0, &state) == X_ERROR_SUCCESS);
++  CHECK(state.gamepad.buttons == X_INPUT_GAMEPAD_A);
++
++  X_INPUT_VIBRATION motors{};
++  motors.left_motor_speed = 0x4567;
++  motors.right_motor_speed = 0x89AB;
++  REQUIRE(system.SetState(0, &motors) == X_ERROR_SUCCESS);
++  CHECK(pad.low == 0x4567);
++  CHECK(pad.high == 0x89AB);
++  REQUIRE(pad.Detach());
++  REQUIRE(system.GetState(0, &state) == X_ERROR_DEVICE_NOT_CONNECTED);
++  CHECK_FALSE(system.GetConnectedUsers().test(0));
++  CHECK(system.SetState(0, &motors) == X_ERROR_DEVICE_NOT_CONNECTED);
++  REQUIRE(pad.Attach());
++  REQUIRE(system.GetState(0, &state) == X_ERROR_SUCCESS);
++  CHECK(system.GetConnectedUsers().test(0));
++  CHECK(state.gamepad.buttons == 0);
++  CHECK(backend->SetDeviceVibration(devices.front().id, &motors) == X_ERROR_DEVICE_NOT_CONNECTED);
++  REQUIRE(system.SetState(0, &motors) == X_ERROR_SUCCESS);
++  CHECK(pad.low == 0x4567);
++  X_INPUT_VIBRATION stopped{};
++  REQUIRE(system.SetState(0, &stopped) == X_ERROR_SUCCESS);
++  CHECK(pad.low == 0);
++  CHECK(pad.high == 0);
++}
+diff --git a/tests/unit/input/virtual_gamepad.cpp b/tests/unit/input/virtual_gamepad.cpp
+new file mode 100644
+index 0000000..d153dad
+--- /dev/null
++++ b/tests/unit/input/virtual_gamepad.cpp
+@@ -0,0 +1,75 @@
++#include "virtual_gamepad.h"
++
++#include <rex/input/sdl/sdl_input_driver.h>
++
++namespace rex::input::sdl {
++
++#ifdef _WIN32
++// Keep the real controllers out of this test process even on developer
++// machines with an active XInput or DualSense connection.
++static constexpr const char* kHardwareDrivers[] = {
++    SDL_HINT_JOYSTICK_HIDAPI, SDL_HINT_XINPUT_ENABLED, SDL_HINT_JOYSTICK_RAWINPUT,
++    SDL_HINT_JOYSTICK_DIRECTINPUT, SDL_HINT_JOYSTICK_WGI, SDL_HINT_JOYSTICK_GAMEINPUT,
++};
++#endif
++
++VirtualGamepadFixture::~VirtualGamepadFixture() {
++  if (id) Detach();
++#ifdef _WIN32
++  if (driver_) driver_->CloseGamepads();
++  for (const auto* hint : kHardwareDrivers) SDL_ResetHint(hint);
++#endif
++}
++
++bool VirtualGamepadFixture::Initialize(SDLInputDriver& driver) {
++#ifdef _WIN32
++  driver_ = &driver;
++  for (const auto* hint : kHardwareDrivers) SDL_SetHint(hint, "0");
++#endif
++  driver.InitializeGamepads();
++  return driver.SDL_Gamepad_initialized_;
++}
++
++bool VirtualGamepadFixture::HasExistingPads() {
++  return SDL_HasGamepad();
++}
++
++static bool SDLCALL CaptureRumble(void* userdata, Uint16 low, Uint16 high) {
++  auto& pad = *static_cast<VirtualGamepadFixture*>(userdata);
++  pad.low = low;
++  pad.high = high;
++  return true;
++}
++
++bool VirtualGamepadFixture::Attach() {
++  SDL_VirtualJoystickDesc desc{};
++  SDL_INIT_INTERFACE(&desc);
++  desc.type = SDL_JOYSTICK_TYPE_GAMEPAD;
++  desc.name = "ReX test gamepad";
++  desc.naxes = SDL_GAMEPAD_AXIS_COUNT;
++  desc.nbuttons = SDL_GAMEPAD_BUTTON_DPAD_RIGHT + 1;
++  desc.userdata = this;
++  desc.Rumble = CaptureRumble;
++  low = high = 0;
++  id = SDL_AttachVirtualJoystick(&desc);
++  SDL_PumpEvents();
++  return id && SDL_IsGamepad(id);
++}
++
++bool VirtualGamepadFixture::Press(bool down) {
++  auto* joystick = SDL_GetJoystickFromID(id);
++  if (!joystick || !SDL_SetJoystickVirtualButton(joystick, SDL_GAMEPAD_BUTTON_SOUTH, down)) {
++    return false;
++  }
++  SDL_UpdateJoysticks();
++  return true;
++}
++
++bool VirtualGamepadFixture::Detach() {
++  if (!SDL_DetachVirtualJoystick(id)) return false;
++  id = 0;
++  SDL_PumpEvents();
++  return true;
++}
++
++}  // namespace rex::input::sdl
+diff --git a/tests/unit/input/virtual_gamepad.h b/tests/unit/input/virtual_gamepad.h
+new file mode 100644
+index 0000000..5367efc
+--- /dev/null
++++ b/tests/unit/input/virtual_gamepad.h
+@@ -0,0 +1,29 @@
++#pragma once
++
++#include <cstdint>
++
++namespace rex::input::sdl {
++
++class SDLInputDriver;
++
++// SDL is static in rexruntime. Exercise its SDL instance rather than a second
++// copy linked into the Catch2 executable.
++struct VirtualGamepadFixture {
++  uint32_t id = 0;
++  uint16_t low = 0;
++  uint16_t high = 0;
++
++  ~VirtualGamepadFixture();
++  bool Initialize(SDLInputDriver& driver);
++  bool HasExistingPads();
++  bool Attach();
++  bool Press(bool down);
++  bool Detach();
++
++ private:
++#ifdef _WIN32
++  SDLInputDriver* driver_ = nullptr;
++#endif
++};
++
++}  // namespace rex::input::sdl
 diff --git a/thirdparty/CMakeLists.txt b/thirdparty/CMakeLists.txt
 index 974cd42..670f151 100644
 --- a/thirdparty/CMakeLists.txt

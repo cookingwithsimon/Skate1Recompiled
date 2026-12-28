@@ -1,4 +1,6 @@
 #include <catch2/catch_test_macros.hpp>
+#include <array>
+#include <bit>
 #include <cmath>
 #include <rex/cvar.h>
 #include <rex/ppc.h>
@@ -62,6 +64,27 @@ TEST_CASE("Skate1 ultrawide centres the original HUD", "[skate1]") {
   Skate1UltrawideHudOrthoHook(left, right);
   CHECK(std::abs(left.f64 + 200.0) < 1e-9);
   CHECK(std::abs(right.f64 - 1480.0) < 1e-9);
+  auto quad = [](float half_width) {
+    std::array<uint32_t, 24> data{};
+    for (int i = 0; i < 6; ++i) {
+      float x = (i == 0 || i == 1 || i == 5) ? -half_width : half_width;
+      float y = (i == 0 || i == 4 || i == 5) ? 360.f : -360.f;
+      data[4*i] = __builtin_bswap32(std::bit_cast<uint32_t>(x));
+      data[4*i+1] = __builtin_bswap32(std::bit_cast<uint32_t>(y));
+      data[4*i+2] = 0x3F;
+      data[4*i+3] = 0xAB000000;
+    }
+    return data;
+  };
+  auto pause = quad(640);
+  CHECK(Skate1WidenPauseOverlay(reinterpret_cast<uint8_t*>(pause.data())));
+  CHECK(pause == quad(840));
+  CHECK_FALSE(Skate1WidenPauseOverlay(reinterpret_cast<uint8_t*>(pause.data())));
+  auto other = quad(640);
+  other[21] = 0;
+  auto before = other;
+  CHECK_FALSE(Skate1WidenPauseOverlay(reinterpret_cast<uint8_t*>(other.data())));
+  CHECK(other == before);
   REXCVAR_SET(skate1_ultrawide, false);
   REXCVAR_SET(skate1_aspect_ratio, 0.0);
   Skate1UltrawideConfigure();

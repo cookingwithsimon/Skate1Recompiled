@@ -22,7 +22,31 @@ Edit `skate1.toml` beside the executable with the game closed. The
 | Adjust controls | Set `left_stick_deadzone_percentage` or `right_stick_deadzone_percentage` to a fraction such as 0.12. Set `hid_rumble_enabled = false` to disable vibration. |
 | Collect diagnostics | Set `audio_stats = true` and `skate1_frame_stats = true`. Record the backend, device, scale, location and steps. Check logs for private paths before sharing. |
 
-## Results on 28 December 2026
+## Follow-up checks on 28 December 2026
+
+The full Windows suite passed 242 cases and 2,561 assertions with zero skips.
+Four previously skipped bitstream cases now run. The writer preserves adjoining
+bits and uses the same byte order as the reader. The new tests check every
+starting bit position and every field width from 0 through 57 against an
+independent bit-by-bit reference. The photo hooks, 14 readback tests and three
+ISO tests also passed, along with four checks for the diagnostic tools.
+
+| Area | Result |
+|---|---|
+| 21:9 pause screen | The pause menu stayed centred. In Downtown Freeskate the left and right outer 11% of the image dimmed by 73% and 68% on D3D12, and 74% and 69% on Vulkan. These are mean luminance changes from paired frames. |
+| Magazine covers | The test pad called the game's magazine photo request in an isolated profile. Both backends produced a 640×360 JPEG with luminance spanning 0–255 and restored readback. This exercises the encoder and album slot. Full challenge progression and subsequent cover reload remain untested. |
+| Audio | The worker now wakes without an additional 500 ms sleep and SDL waits for the first guest frame. On the 124-second D3D12 and 150-second Vulkan runs, the mix was active and the 53 complete reporting windows recorded zero inserted silence and zero full-scale samples. Speaker quality and audiovisual sync still need listening tests. |
+| Input | 17 tests passed. Ten repeated SDL virtual controller runs covered removal during rumble and reconnection. A real XInput controller returned 20 successful state reads. Hardware unplugging, motor response and Steam Input remain unverified. |
+| macOS | Local checks covered configuration generation, preserving edits, C++ syntax, CI YAML and staging commands. The new Apple Silicon CI host checks the loader, MoltenVK and Xenos without retail files. Native compilation, CI execution and gameplay are still pending. |
+
+The first two wide test reports flagged a missing EA HD bumper. At 1260×540
+the SDK reports a standard-definition mode and the game requests only the
+second logo. The runner now checks the exact list for the chosen resolution.
+The final portable build passed 26-second startup and shutdown checks in
+Vulkan wide and D3D12 default modes. Both runs logged the expected logo skips,
+an active mix and zero inserted silence with both test build options disabled.
+
+## Initial integration baseline on 28 December 2026
 
 The Windows build passed eight timed runs with isolated saves, 1× scaling and
 clean shutdown. All runs loaded the requested backend and reported zero unknown
@@ -54,16 +78,14 @@ override was active for about 53–60 ms per capture. That duration includes the
 two-frame wait. It is not a measurement of GPU stall time.
 
 Vulkan Career exercised eight one-packet XMA transitions from offset 16416
-to 32. Its first audio window logged 42 silence chunks. Listening tests are
-still needed to assess audible dropouts and sync. The 21:9 pause overlay
-leaves its outer edges undimmed. MAG challenge covers, physical hotplug and
-rumble, Steam Input and macOS remain unverified.
+to 32. Before the audio startup fix its first audio window logged 42 silence
+chunks, or 224 ms.
 
 ## Repeat the checks
 
 Follow [the build steps](README.md) first, including `python tools/apply_sdk.py`.
 The script applies the patch once to the SDK submodule. The patch was also
-checked against a clean Git index at `a667bdbd` and reproduced all 25 SDK files.
+checked against a clean Git index at `a667bdbd` and reproduced all 35 SDK files.
 
 ```bat
 devenv.bat cmake --preset win-amd64-relwithdebinfo -DREXGLUE_BUILD_TESTS=ON -DSKATE1_PLAYTEST=OFF
@@ -72,13 +94,10 @@ third_party\rexglue-sdk\out\win-amd64\unit_tests.exe
 third_party\rexglue-sdk\out\win-amd64\photo_hooks_test.exe
 out\build\win-amd64-relwithdebinfo\photo_readback_test.exe
 python tools/test_extract_iso.py
+python tools/test_smoke.py
 python tools/smoke.py --seconds 38 --skip-intro
 python tools/smoke.py --backend vulkan --seconds 190
 ```
-
-The suite passed 231 cases and 1,080 assertions. Four existing
-`BitStream::Write` cases explicitly skip because of byte order. The standalone
-photo hook check, 14 readback tests and three ISO tests also passed.
 
 The smoke runner needs Windows and Python 3.11+. It prints a new run directory
 under `work` and saves the initial settings, logs and `report.json`. Use
@@ -94,6 +113,13 @@ or `python tools/test_pad.py PATH snap` with the printed directory. The test
 driver requires the marker file in that run. It is excluded from normal builds.
 After saving photos, run `python tools/check_photos.py PATH --minimum 3` with
 Pillow installed. Lower the minimum for runs with fewer photos.
+
+In Freeskate with a disposable profile and an empty first album slot, run
+`python tools/test_pad.py PATH cover`, then `python tools/check_photos.py PATH --cover`.
+This writes a test cover into the guest album and checks the resulting JPEG.
+After a timed run use `python tools/audio_check.py PATH` to verify signal levels
+and silence counters. The diagnostic uses aggregate values before SDL device
+conversion and saves no audio.
 
 ## Sources
 

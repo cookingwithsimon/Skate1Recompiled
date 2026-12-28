@@ -42,6 +42,14 @@ def summarize(log):
     )
 
 
+def expected_logos(settings):
+    # VdQueryVideoMode uses the window dimensions when there is no explicit
+    # guest mode. Skate only requests EAHD_Bumper on a high-definition display.
+    width = settings.get("video_mode_width", settings.get("window_width", 1280))
+    height = settings.get("video_mode_height", settings.get("window_height", 720))
+    return ["0", "1"] if width >= 1280 or height >= 720 else ["1"]
+
+
 def close_window(pid):
     user32 = ctypes.windll.user32
     @ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
@@ -111,12 +119,13 @@ def main():
                      for p in sorted((run / "logs").glob("*.log")))
     report = summarize(logs)
     report.update(profile=args.profile, seconds=args.seconds, exited=proc.returncode,
+                  expected_logos=expected_logos(settings) if args.skip_intro else [],
                   survived=survived, forced_shutdown=timed_out)
     report["passed"] = bool(survived and proc.returncode == 0 and not timed_out
                             and report["backend"] == args.backend and report["loaded"]
                             and report["swaps"] and report["audio"] and not report["xma_errors"]
                             and not report["unknown_settings"] and not report["photo_timeouts"]
-                            and (not args.skip_intro or report["skipped_logos"] == ["0", "1"]))
+                            and report["skipped_logos"] == report["expected_logos"])
     (run / "report.json").write_text(json.dumps(report, indent=2))
     print(json.dumps(report, indent=2))
     return 0 if report["passed"] else 1

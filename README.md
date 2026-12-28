@@ -56,15 +56,14 @@ movie and story videos still play.
 To use an SDK checkout elsewhere, apply the same patch there before configuring
 with `-DREXSDK_DIR=<path>`.
 
-### macOS (Apple Silicon, untested)
+### macOS (Apple Silicon)
 
-The SDK supports macOS on ARM64 through Vulkan on MoltenVK. Nobody has run the
-game on a Mac yet, so expect rendering bugs; reports in the issues are welcome.
-Intel Macs are not supported. Apple Clang is rejected by the SDK, so use
-Homebrew LLVM.
+The Mac port uses Vulkan through MoltenVK on ARM64. The SDK accepts Apple
+Clang 16 or later. The presets below use Homebrew LLVM. The latest integration
+changes still need an Apple Silicon gameplay test.
 
 ```sh
-brew install llvm cmake ninja python molten-vk vulkan-loader
+brew install llvm cmake ninja python
 git clone https://github.com/cookingwithsimon/Skate1Recompiled
 cd Skate1Recompiled
 git submodule update --init third_party/rexglue-sdk
@@ -77,24 +76,20 @@ cd ../..
 
 python3 tools/extract_iso.py "Skate. (USA).iso" game
 
-# Build the rexglue tool from the SDK on its own: the project can't be
-# configured until codegen has written generated/rexglue.cmake.
-cmake -S third_party/rexglue-sdk -B out/sdk -G Ninja -DCMAKE_BUILD_TYPE=Release \
-  -DCMAKE_C_COMPILER=/opt/homebrew/opt/llvm/bin/clang \
-  -DCMAKE_CXX_COMPILER=/opt/homebrew/opt/llvm/bin/clang++ \
-  -DCMAKE_OSX_ARCHITECTURES=arm64 -DREXGLUE_ENABLE_TRACY=OFF
-cmake --build out/sdk --target rexglue
+# The first configure builds just the SDK and code generator.
+cmake --preset macos-arm64-release
+cmake --build --preset macos-arm64-release --target rexglue
 REXGLUE=third_party/rexglue-sdk/out/mac-arm64/rexglue   # the SDK writes the tool here, not under out/sdk
 "$REXGLUE" codegen skate1_manifest.toml   # answer yes if it asks to write generated files
 
-cmake --preset macos-arm64-relwithdebinfo
-cmake --build out/build/macos-arm64-relwithdebinfo
+cmake --preset macos-arm64-release
+cmake --build --preset macos-arm64-release --target skate1
 ```
 
-The build copies `libMoltenVK.dylib`, the Vulkan loader and a `MoltenVK_icd.json`
-next to the `skate1` binary. Copy `config/skate1.runtime.toml` there as
-`skate1.toml` and put the extracted `game/` folder beside it, or point
-`game_data_root` at it. The `d3d12_*` settings are ignored on macOS.
+The build stages the Vulkan loader, MoltenVK and its ICD under `vulkan/` beside
+the executable. A fresh build creates `skate1.toml` without Windows-only
+`d3d12_*` settings and preserves later edits. Put `game/` beside the executable
+or set `game_data_root` to its absolute path.
 
 ## SDK
 

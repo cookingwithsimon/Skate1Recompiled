@@ -21,6 +21,20 @@ if(REXSDK_DIR AND EXISTS "${REXSDK_DIR}/include/rex/system/gpu_plugin.h")
     endif()
 endif()
 
+if(APPLE)
+    # The SDK's Vulkan staging helper resolves its ICD from the caller's
+    # scope. The SDK subdirectory keeps its own REXGLUE_ROOT private.
+    if(REXSDK_DIR)
+        set(REXGLUE_ROOT "${REXSDK_DIR}")
+    endif()
+    function(skate1_macos_config target)
+        add_custom_command(TARGET ${target} POST_BUILD
+            COMMAND ${CMAKE_COMMAND} "-DDEST=$<TARGET_FILE_DIR:${target}>/skate1.toml"
+                -P "${CMAKE_CURRENT_SOURCE_DIR}/tools/macos_config.cmake"
+            VERBATIM)
+    endfunction()
+endif()
+
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/generated/rexglue.cmake")
     include(generated/rexglue.cmake)
 else()
@@ -32,6 +46,19 @@ else()
             "or pass -DREXSDK_DIR=<path to rexglue-sdk>.")
     endif()
     add_subdirectory("${REXSDK_DIR}" rexglue-sdk)
+    if(APPLE AND TARGET unit_tests)
+        # Exercise the app-side staging rules on CI without any retail files.
+        set_target_properties(rexglue PROPERTIES INSTALL_RPATH "@executable_path"
+            BUILD_WITH_INSTALL_RPATH ON)
+        add_executable(skate1_macos_smoke tools/macos_smoke.cpp)
+        target_link_libraries(skate1_macos_smoke PRIVATE rex::runtime)
+        rexglue_configure_target(skate1_macos_smoke GPU_PLUGINS xenos)
+        skate1_macos_config(skate1_macos_smoke)
+        add_executable(photo_readback_test tests/photo_readback_test.cpp)
+        target_sources(unit_tests PRIVATE tests/skate1_hooks_test.cpp
+            src/skate1_intro_fx.cpp src/skate1_ultrawide.cpp)
+        target_include_directories(unit_tests PRIVATE src)
+    endif()
     message(STATUS "generated/rexglue.cmake not found: configured the SDK only. "
         "Build the rexglue target, run codegen, then reconfigure.")
     return()
@@ -65,6 +92,9 @@ endif()
 # Since SDK 0.10 the Xenos GPU emulation is a runtime-loaded plugin; this stages
 # rexgpu-xenos next to the exe (the runtime config selects it via gpu_plugin).
 rexglue_setup_target(skate1 GPU_PLUGINS xenos)
+if(APPLE)
+    skate1_macos_config(skate1)
+endif()
 
 option(SKATE1_PLAYTEST "Enable local portable test pad and guest frame capture" OFF)
 if(SKATE1_PLAYTEST)
@@ -92,10 +122,9 @@ if(TARGET unit_tests)
     target_include_directories(unit_tests PRIVATE src)
 endif()
 
-# The SDK writes librexruntime into its own out/<platform> folder, but the host
-# only looks next to itself (@loader_path / $ORIGIN). Windows stages it via
-# TARGET_RUNTIME_DLLS in the SDK; do the same here for macOS and Linux.
-if(NOT WIN32 AND TARGET rexruntime)
+# The SDK stages rexruntime for Windows and macOS. Linux also needs a copy
+# beside the executable so $ORIGIN resolves it.
+if(NOT WIN32 AND NOT APPLE AND TARGET rexruntime)
     add_custom_command(TARGET skate1 POST_BUILD
         COMMAND ${CMAKE_COMMAND} -E copy_if_different
             $<TARGET_FILE:rexruntime> $<TARGET_FILE_DIR:skate1>

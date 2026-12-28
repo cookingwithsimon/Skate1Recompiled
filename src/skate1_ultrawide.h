@@ -20,5 +20,7 @@ double Skate1UltrawideAspect();
 // Mid-asm hooks (config/skate1_functions.toml, needs a regen).
 void Skate1UltrawideHudOrthoHook(PPCRegister& f1, PPCRegister& f2);
 void Skate1UltrawideFullscreenQuadHook(PPCRegister& r5);
+void Skate1UltrawideOverlayHook(PPCRegister& last_x, PPCRegister& count);
+bool Skate1WidenPauseOverlay(uint8_t* vertices);
 void Skate1UltrawideProjAspectHook(PPCRegister& f0);        // alt. to the data write
 void Skate1UltrawideFovExtentsAspectHook(PPCRegister& f12); // alt. to the data write

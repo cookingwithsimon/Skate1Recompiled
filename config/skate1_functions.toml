@@ -553,6 +553,13 @@ address = 0x8242B738          # bl 0x824250D8
 name = "Skate1UltrawideFullscreenQuadHook"
 registers = ["r5"]
 
+# APT solid-colour triangles. At the end of the vertex copy loop, r6 is
+# the last output x address and r9 the count. Leave textured menus alone.
+[[midasm_hook]]
+address = 0x827508CC          # bl EndVertices, sub_827502C0
+name = "Skate1UltrawideOverlayHook"
+registers = ["r6", "r9"]
+
 # OPTIONAL: use these two INSTEAD of the OnPostSetup data write to 0x82191258
 # (no .rdata write; aspect can be changed live).
 # [[midasm_hook]]

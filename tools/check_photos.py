@@ -31,9 +31,24 @@ def check(run, minimum):
         raise ValueError(f"Expected {minimum} distinct views, found {len(distinct)}")
 
 
+def check_cover(run):
+    path = run / "cover-0.jpg"
+    with Image.open(path) as image:
+        if image.format != "JPEG" or image.size != (640, 360):
+            raise ValueError(f"Unexpected magazine image {image.format} {image.size}")
+        low, high = image.convert("L").getextrema()
+        if high == low:
+            raise ValueError("Magazine cover is blank")
+        print(path.name, image.size, "luminance", low, high)
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("run", type=Path)
     parser.add_argument("--minimum", type=int, default=1)
+    parser.add_argument("--cover", action="store_true", help="Check the playtest magazine JPEG")
     args = parser.parse_args()
-    check(args.run, args.minimum)
+    if args.cover:
+        check_cover(args.run)
+    else:
+        check(args.run, args.minimum)

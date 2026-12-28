@@ -1,7 +1,6 @@
 // Skate 1 ultrawide / arbitrary aspect support.
 //
-// Static-analysis based; addresses verified against default_82000000_01250000.bin,
-// NOT tested in game.
+// Addresses verified against default_82000000_01250000.bin and a 21:9 run.
 //
 //   0x82191258  double 16/9   projection x-scale (sub_8274F1B0) + fov-extents
 //                             vector (sub_82740190). The ONLY two readers.
@@ -208,6 +207,28 @@ void Skate1UltrawideFullscreenQuadHook(PPCRegister& r5) {
     const float x = LoadGuestF32(base, addr);
     StoreGuestF32(base, addr, x < 640.0f ? x - extra : x + extra);
   }
+}
+
+// Pause uses two untextured triangles centred on the origin. The regular
+// fade hook sees a different draw. Only touch this exact six-vertex layout,
+// after the copy into the command buffer, leaving the source HUD intact.
+bool Skate1WidenPauseOverlay(uint8_t* vertices) {
+  constexpr float x[] = {-640, -640, 640, 640, 640, -640};
+  constexpr float y[] = {360, -360, -360, -360, 360, 360};
+  for (unsigned i = 0; i < 6; ++i) {
+    if (LoadGuestF32(vertices, 16 * i) != x[i] ||
+        LoadGuestF32(vertices, 16 * i + 4) != y[i]) return false;
+  }
+  const float half = static_cast<float>(640.0 + HudExtraHalfWidth());
+  for (unsigned i = 0; i < 6; ++i)
+    StoreGuestF32(vertices, 16 * i, x[i] < 0 ? -half : half);
+  return true;
+}
+
+void Skate1UltrawideOverlayHook(PPCRegister& last_x, PPCRegister& count) {
+  if (count.u32 != 6 || !HudFixActive() || last_x.u32 < 80) return;
+  if (auto* base = GuestMembase())
+    Skate1WidenPauseOverlay(rex::memory::GuestPtr(base, last_x.u32 - 5 * 16));
 }
 
 // Alternative to the data write (no .rdata write, live-toggleable):
