@@ -1,4 +1,4 @@
-# Windows integration test notes
+# Windows and Linux integration test notes
 
 The portable build uses the existing extracted game. Each portable folder has
 its own saves under `userdata`. Keep the new DLLs beside the executable. The GPU
@@ -22,7 +22,85 @@ Edit `skate1.toml` beside the executable with the game closed. The
 | Adjust controls | Set `left_stick_deadzone_percentage` or `right_stick_deadzone_percentage` to a fraction such as 0.12. Set `hid_rumble_enabled = false` to disable vibration. |
 | Collect diagnostics | Set `audio_stats = true` and `skate1_frame_stats = true`. Record the backend, device, scale, location and steps. Check logs for private paths before sharing. |
 
-## Frame pacing on 29 December 2026
+## Loading and portable shader storage
+
+At 30 FPS the render thread now does part of its wait before it takes the
+lock shared with the main loop. It allows 6 ms on Linux and one 60 Hz
+refresh on Windows for rendering, then corrects the remaining timing
+error in Swap. The previous limiter held this lock throughout the wait.
+Under Linux software Vulkan, the title screen kept
+animating for 168 seconds without reaching Start. Both revised Linux
+playtests reached Downtown and accepted the test pad's push command.
+The Linux checks used WSL2, Wayland and Mesa llvmpipe. Software rendering
+ran at roughly 1–3 FPS in the city. The Ally still needs a hardware test.
+The release archive loaded all 212 prepared Vulkan pipelines. The 64-second
+launch recorded active stereo audio with zero inserted silence. The process
+exited with code 0 after SIGTERM. The SDK logged callback delivery warnings
+during teardown. A separate run under concurrent build load had 75 ms of
+inserted silence in its first window and none later.
+
+### Downtown comparison on 29 December 2026
+
+Two 120-second Windows D3D12 playtests used identical executables, DLLs,
+initial settings, disposable save and button sequence. Both selected
+Downtown Freeskate and pushed at 103 seconds. Only the prepared run started
+with local ReXGlue storage. It rebuilt 179 pipelines in 983 ms at launch.
+
+| Measurement | Empty storage | Prepared storage |
+|---|---:|---:|
+| Longest interval entering Downtown (65–110 s) | 476.09 ms | 76.51 ms |
+| Intervals at least 100 ms entering Downtown | 5 | 0 |
+| Worst five-second p95 after startup | 40.51 ms | 33.85 ms |
+| Longest interval across the whole run | 476.09 ms | 126.22 ms |
+
+The prepared run met the 36 ms p95 and 150 ms maximum limits. It averaged
+29.96 swaps per second after warmup. Skater selection still produced a
+126.22 ms pause. The empty-cache control failed both timing limits. Neither
+run inserted audio silence. These measurements cover guest swaps on this
+PC. New scenes or driver changes can still incur compilation costs.
+
+An empty shader cache can still stall on first use. To reuse work from
+completed local portable runs, close the game, then merge matching 1x runs
+into a fresh folder. Keep the resulting files private with your game.
+
+```sh
+python tools/prepare_cache.py d3d12 work/seed work/run1 work/run2
+python tools/prepare_cache.py vulkan work/seed work/run3 work/run4
+python tools/smoke.py --profile performance --seed-cache work/seed --seconds 120 --max-p95-ms 36
+```
+
+Each command reads shader and pipeline records for one backend. It refuses
+to replace an existing pair. On Linux the Vulkan conversion needs
+`libxxhash.so.0`. Windows and Linux write the same version tag with different
+bitfield padding. The converter verifies the record hashes and recalculates
+them for Linux. A hardware driver can still need to compile the descriptions.
+
+Use the prepared folder on the same platform that created it. Run the
+converter on Linux before testing Vulkan records collected on Windows.
+Use `--seed-run` separately to copy the test profile. Omit `--seed-cache` for
+a cold run. The optional `--max-frame-ms` checks the recorded maximum across
+startup and play. Each interval of at least 50 ms also logs the previous swap,
+limiter wait and remaining time. Avoid screenshots during timing comparisons.
+
+## Native Linux handheld build
+
+With the patched SDK, code generation and extracted game in place, run
+these commands on x86-64 Linux with Clang 20, Ninja and Python 3.11 or later.
+
+```sh
+cmake --preset linux-amd64-release -DSKATE1_PLAYTEST=OFF
+cmake --build --preset linux-amd64-release --target skate1
+python3 tools/package_ally.py --seed-cache work/run3
+```
+
+Omit the seed option to package without shaders. The archive in `out` has
+the runtime, Vulkan plugin, settings and launcher. Extract it on a writable
+Linux filesystem. Place your extracted `game` directory beside `run.sh`.
+Launch `./run.sh` or add it to Steam with Proton disabled. Use a gamepad
+layout. RB + Start opens the quit dialog. The preset uses fullscreen,
+1x single-pass rendering, 30 FPS, stereo, SDL input and startup logo skips.
+
+## Earlier frame pacing tests on 29 December 2026
 
 The 30 FPS performance profile now uses a high-resolution waitable timer on
 Windows where available. Small wake-up delays keep the original schedule.
@@ -136,7 +214,7 @@ python tools/smoke.py --seconds 38 --skip-intro
 python tools/smoke.py --backend vulkan --seconds 190
 ```
 
-The smoke runner needs Windows and Python 3.11+. It prints a new run directory
+The smoke runner needs Windows or Linux and Python 3.11+. It prints a new run directory
 under `work` and saves the initial settings, logs and `report.json`. Use
 `--profile wide`, `--profile performance` or `--profile 120hz` to select a preset.
 Use `--seed-run PATH` to copy profiles from an earlier portable run.

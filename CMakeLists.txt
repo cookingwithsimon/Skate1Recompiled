@@ -125,6 +125,11 @@ endif()
 # The SDK stages rexruntime for Windows and macOS. Linux also needs a copy
 # beside the executable so $ORIGIN resolves it.
 if(NOT WIN32 AND NOT APPLE AND TARGET rexruntime)
+    if(TARGET rexgpu-xenos)
+        # The portable copy of the plugin resolves the runtime beside it.
+        set_target_properties(rexgpu-xenos PROPERTIES
+            BUILD_WITH_INSTALL_RPATH ON INSTALL_RPATH "$ORIGIN")
+    endif()
     add_custom_command(TARGET skate1 POST_BUILD
         COMMAND ${CMAKE_COMMAND} -E copy_if_different
             $<TARGET_FILE:rexruntime> $<TARGET_FILE_DIR:skate1>

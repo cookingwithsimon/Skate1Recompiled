@@ -5,8 +5,7 @@
 // scene, scene_msaa_off) it runs well above 30 and the game, the GPU
 // emulation thread and the GPU all do up to twice the work per second. On a
 // handheld that is heat and battery for nothing visible. frame_rate_cap
-// sleeps the render thread in D3D Swap (sub_82CCBE98) until the cap's frame
-// time has passed since the previous one.
+// sleeps before the render loop takes its lock, or at Swap on other paths.
 
 #include <algorithm>
 #include <array>
@@ -82,23 +81,68 @@ void WaitForFrame(SwapClock::time_point deadline) {
   }
 }
 
-void RecordSwap() {
-  using Clock = std::chrono::steady_clock;
-  const auto now = Clock::now();
+struct FrameLimiter {
+  SwapClock::time_point deadline{};
+  SwapClock::duration waited{};
+
+  void WaitUntil(SwapClock::time_point target) {
+    const auto start = SwapClock::now();
+    if (target <= start) return;
+    WaitForFrame(target);
+    waited += SwapClock::now() - start;
+  }
+
+  void BeforeRender() {
+    if (deadline == SwapClock::time_point{}) return;
+    // Allow for variable render work. Swap corrects the remaining error
+    // against the original deadline, so the two waits never compound.
+    // On Windows, leave one 60 Hz refresh for the title movie and driver.
+    // The Linux renderer needs a longer unlocked interval during loading.
+#if defined(_WIN32)
+    constexpr auto allowance = std::chrono::microseconds(16667);
+#else
+    constexpr auto allowance = std::chrono::milliseconds(6);
+#endif
+    WaitUntil(deadline - allowance);
+  }
+
+  void AtSwap(int32_t cap) {
+    const auto period = std::chrono::duration_cast<SwapClock::duration>(
+        std::chrono::duration<double>(1.0 / cap));
+    WaitUntil(deadline);
+    deadline = skate1::NextFrameDeadline(deadline, SwapClock::now(), period);
+  }
+};
+thread_local FrameLimiter limiter;
+
+void RecordSwap(SwapClock::time_point now, SwapClock::duration last_swap,
+                SwapClock::duration waited) {
+  using Millis = std::chrono::duration<double, std::milli>;
   thread_local auto start = now;
   thread_local auto previous = now;
   thread_local std::array<double, 2048> samples;
   thread_local size_t count = 0;
   if (now == previous) return;
-  samples[count++] = std::chrono::duration<double, std::milli>(now - previous).count();
+  const auto interval = now - previous;
+  samples[count++] = Millis(interval).count();
+  if (interval >= std::chrono::milliseconds(50)) {
+    REXLOG_INFO("Skate 1 long frame: ms={:.2f} previous_swap_ms={:.2f} "
+                "between_swaps_ms={:.2f} limiter_ms={:.2f}",
+                Millis(interval).count(), Millis(last_swap).count(),
+                Millis(interval - waited - last_swap).count(), Millis(waited).count());
+  }
   previous = now;
   const double seconds = std::chrono::duration<double>(now - start).count();
   if (seconds < 5.0 && count < samples.size()) return;
   std::sort(samples.begin(), samples.begin() + count);
+  const auto end = samples.begin() + count;
   REXLOG_INFO("Skate 1 swaps: n={} seconds={:.3f} fps={:.2f} median_ms={:.2f} "
-              "p95_ms={:.2f} p99_ms={:.2f}", count, seconds, count / seconds,
+              "p95_ms={:.2f} p99_ms={:.2f} max_ms={:.2f} over_50ms={} over_100ms={}",
+              count, seconds, count / seconds,
               samples[count / 2], samples[(95 * count - 1) / 100],
-              samples[(99 * count - 1) / 100]);
+              samples[(99 * count - 1) / 100], samples[count - 1],
+              end - std::lower_bound(samples.begin(), end, 50.0),
+              end - std::lower_bound(samples.begin(), end, 100.0));
   count = 0;
   start = now;
 }
@@ -108,18 +152,26 @@ void RecordSwap() {
 void Skate1PlaytestFrame();
 #endif
 
+// In sub_82BB9490 the render thread reads its frame timer here, takes
+// the same critical section as the main thread at 82BB9568, then calls
+// Swap while still holding it. Sleeping inside that section can starve
+// loading. Only the timer call in that loop can wait ahead of Swap.
+REX_HOOK_RAW(sub_82AF62A0) {
+  if (ctx.lr == 0x82BB9514) limiter.BeforeRender();
+  __imp__sub_82AF62A0(ctx, base);
+}
+
 REX_HOOK_RAW(sub_82CCBE98) {
 #ifdef SKATE1_PLAYTEST
   Skate1PlaytestFrame();
 #endif
+  const bool stats = REXCVAR_GET(skate1_frame_stats);
   const int32_t cap = REXCVAR_GET(frame_rate_cap);
-  if (cap > 0) {
-    thread_local SwapClock::time_point next_frame{};
-    const auto period = std::chrono::duration_cast<SwapClock::duration>(
-        std::chrono::duration<double>(1.0 / cap));
-    if (next_frame > SwapClock::now()) WaitForFrame(next_frame);
-    next_frame = skate1::NextFrameDeadline(next_frame, SwapClock::now(), period);
-  }
-  if (REXCVAR_GET(skate1_frame_stats)) RecordSwap();
+  if (cap > 0) limiter.AtSwap(cap);
+  thread_local SwapClock::duration last_swap{};
+  if (stats) RecordSwap(SwapClock::now(), last_swap, limiter.waited);
+  limiter.waited = {};
+  const auto before_swap = stats ? SwapClock::now() : SwapClock::time_point{};
   __imp__sub_82CCBE98(ctx, base);
+  if (stats) last_swap = SwapClock::now() - before_swap;
 }

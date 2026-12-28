@@ -1,11 +1,20 @@
 """Regression tests for diagnostics without a game install or audio device."""
+import tempfile
 import unittest
+from pathlib import Path
 
 import audio_check
 import smoke
 
 
 class SmokeTests(unittest.TestCase):
+    @staticmethod
+    def _swap_line(**fields):
+        base = dict(n=150, seconds=5.0, fps=30, median_ms=33.33, p95_ms=33.5, p99_ms=34,
+                    max_ms=40, over_50ms=0, over_100ms=0)
+        base.update(fields)
+        return " ".join(f"{key}={value}" for key, value in base.items())
+
     def test_frame_timing_uses_complete_windows_after_warmup(self):
         warmup = "n=80 seconds=5.000 fps=16 median_ms=50 p95_ms=120 p99_ms=180"
         normal = "n=150 seconds=5.000 fps=30 median_ms=33.33 p95_ms=33.5 p99_ms=34"
@@ -20,6 +29,69 @@ class SmokeTests(unittest.TestCase):
     def test_missing_or_incomplete_timing_cannot_pass_a_limit(self):
         self.assertIsNone(smoke.pacing_summary([]))
         self.assertIsNone(smoke.pacing_summary(["start", "start", "n=150 seconds=5"]))
+
+    def test_hitch_metrics_aggregate_every_window_including_startup(self):
+        swaps = [
+            self._swap_line(n=80, over_50ms=2, over_100ms=1, max_ms=220),
+            self._swap_line(n=90, over_50ms=1, over_100ms=0, max_ms=180),
+            self._swap_line(over_50ms=0, over_100ms=0, max_ms=35),
+            self._swap_line(over_50ms=3, over_100ms=2, max_ms=160),
+        ]
+        result = smoke.pacing_summary(swaps)
+        self.assertEqual(result["startup_worst_frame_ms"], 220)
+        self.assertEqual(result["worst_frame_ms"], 220)
+        self.assertEqual(result["total_over_50ms"], 6)
+        self.assertEqual(result["total_over_100ms"], 3)
+
+    def test_old_swap_logs_keep_steady_pacing_without_hitch_fields(self):
+        warmup = "n=80 seconds=5.000 fps=16 median_ms=50 p95_ms=120 p99_ms=180"
+        normal = "n=150 seconds=5.000 fps=30 median_ms=33.33 p95_ms=33.5 p99_ms=34"
+        result = smoke.pacing_summary([warmup, warmup, normal])
+        self.assertEqual(result["windows"], 1)
+        self.assertNotIn("worst_frame_ms", result)
+
+    def test_hitch_after_final_window_is_counted_once(self):
+        swaps = [self._swap_line()] * 3
+        log = ("Skate 1 long frame: ms=61.01\nSkate 1 swaps: " + swaps[-1] +
+               "\nSkate 1 long frame: ms=155.20 previous_swap_ms=151.00")
+        result = smoke.pacing_summary(swaps, log)
+        self.assertEqual(result["worst_frame_ms"], 155.2)
+        self.assertEqual(result["total_over_50ms"], 1)
+        self.assertEqual(result["total_over_100ms"], 1)
+
+    def test_invalid_hitch_counts_do_not_pass(self):
+        for bad in ("inf", -1, 1.5, 151):
+            self.assertIsNone(smoke.hitch_metrics([self._swap_line(over_50ms=bad)] * 3))
+        self.assertIsNone(smoke.hitch_metrics([self._swap_line(over_100ms=1)] * 3))
+
+    def test_hitch_metrics_fail_closed_when_any_window_lacks_fields(self):
+        complete = self._swap_line()
+        incomplete = ("n=150 seconds=5.000 fps=30 median_ms=33.33 p95_ms=33.5 p99_ms=34 "
+                      "max_ms=40 over_50ms=0")
+        swaps = [complete, complete, complete, incomplete]
+        result = smoke.pacing_summary(swaps)
+        self.assertNotIn("worst_frame_ms", result)
+        self.assertIsNone(smoke.hitch_metrics(swaps))
+
+    def test_seed_cache_copies_portable_userdata_cache_only(self):
+        with tempfile.TemporaryDirectory() as temp:
+            temp = Path(temp)
+            seed = temp / "seed"
+            run = temp / "run"
+            seed.mkdir()
+            run.mkdir()
+            (seed / "portable.txt").touch()
+            cache = seed / "userdata" / "cache" / "shaders" / "shareable"
+            cache.mkdir(parents=True)
+            (cache / "cached.shader").write_text("shader", encoding="utf-8")
+            (seed / "userdata" / "B13E07DFF9AB6772").mkdir(parents=True)
+
+            smoke.seed_cache_from_portable(seed, run)
+
+            self.assertEqual((run / "userdata" / "cache" / "shaders" / "shareable"
+                              / "cached.shader").read_text(encoding="utf-8"), "shader")
+            self.assertFalse((run / "userdata" / "B13E07DFF9AB6772").exists())
+            self.assertEqual((cache / "cached.shader").read_text(encoding="utf-8"), "shader")
 
     def test_hd_bumper_follows_guest_mode(self):
         self.assertEqual(smoke.expected_logos({}), ["0", "1"])

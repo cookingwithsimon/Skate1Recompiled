@@ -1,4 +1,4 @@
-"""Run a Windows build in a new disposable portable folder, recording metrics.
+"""Run a Windows or Linux build in a new disposable portable folder, recording metrics.
 
 Python 3.11+. No real save files are touched. Each launch has its own cache.
 """
@@ -12,11 +12,13 @@ import re
 import shutil
 import statistics
 import subprocess
+import sys
 import tempfile
 import time
 import tomllib
 
 ROOT = Path(__file__).resolve().parents[1]
+LINUX = sys.platform == "linux"
 PROFILES = {
     "default": {},
     "performance": dict(scene_msaa_off=True, frame_rate_cap=30, audio_force_stereo=True,
@@ -52,7 +54,45 @@ def expected_logos(settings):
     return ["0", "1"] if width >= 1280 or height >= 720 else ["1"]
 
 
-def pacing_summary(swaps):
+def portable_cache_dir(portable_run):
+    return portable_run / "userdata" / "cache"
+
+
+def seed_cache_from_portable(seed_run, run):
+    if not (seed_run / "portable.txt").is_file():
+        raise ValueError("--seed-cache must be a portable run")
+    src = portable_cache_dir(seed_run)
+    if not src.is_dir():
+        raise ValueError("--seed-cache run has no userdata/cache")
+    dst = portable_cache_dir(run)
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copytree(src, dst)
+
+
+def hitch_metrics(swaps):
+    """Per-window hitch counts across every swap log line, including startup."""
+    if len(swaps) < 3:
+        return None
+    rows = []
+    for window in swaps:
+        fields = dict(re.findall(r"(\w+)=(\S+)", window))
+        try:
+            max_ms = float(fields["max_ms"])
+            over_50 = int(fields["over_50ms"])
+            over_100 = int(fields["over_100ms"])
+            count = int(fields["n"])
+        except (KeyError, ValueError):
+            return None
+        if not math.isfinite(max_ms) or max_ms <= 0 or not 0 <= over_100 <= over_50 <= count:
+            return None
+        rows.append(dict(max_ms=max_ms, over_50ms=over_50, over_100ms=over_100))
+    return dict(worst_frame_ms=max(r["max_ms"] for r in rows),
+                startup_worst_frame_ms=max(r["max_ms"] for r in rows[:2]),
+                total_over_50ms=sum(r["over_50ms"] for r in rows),
+                total_over_100ms=sum(r["over_100ms"] for r in rows))
+
+
+def pacing_summary(swaps, log=""):
     """Measure steady guest swaps, excluding two startup windows."""
     rows = []
     for window in swaps[2:]:
@@ -71,11 +111,22 @@ def pacing_summary(swaps):
     seconds = sum(r["seconds"] for r in rows)
     # The log records quantiles per window. A median of those values cannot
     # give the percentile over the entire run.
-    return dict(windows=len(rows), average_fps=round(count / seconds, 2),
-                median_window_ms={key: round(statistics.median(r[key] for r in rows), 3)
-                                  for key in ("median_ms", "p95_ms", "p99_ms")},
-                worst_window_p95_ms=max(r["p95_ms"] for r in rows),
-                worst_window_p99_ms=max(r["p99_ms"] for r in rows))
+    timing = dict(windows=len(rows), average_fps=round(count / seconds, 2),
+                  median_window_ms={key: round(statistics.median(r[key] for r in rows), 3)
+                                    for key in ("median_ms", "p95_ms", "p99_ms")},
+                  worst_window_p95_ms=max(r["p95_ms"] for r in rows),
+                  worst_window_p99_ms=max(r["p99_ms"] for r in rows))
+    hitch = hitch_metrics(swaps)
+    if hitch:
+        # A slow frame can occur after the final complete five-second window.
+        # The individual messages precede the window containing them.
+        tail = log.rpartition("Skate 1 swaps:")[2]
+        for ms in re.findall(r"Skate 1 long frame: ms=(\d+\.\d+)", tail):
+            hitch["worst_frame_ms"] = max(hitch["worst_frame_ms"], float(ms))
+            hitch["total_over_50ms"] += 1
+            hitch["total_over_100ms"] += float(ms) >= 100
+        timing.update(hitch)
+    return timing
 
 
 def close_window(pid):
@@ -92,17 +143,23 @@ def close_window(pid):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--build", type=Path, default=ROOT / "out/build/win-amd64-relwithdebinfo")
+    preset = "linux-amd64-release" if LINUX else "win-amd64-relwithdebinfo"
+    parser.add_argument("--build", type=Path, default=ROOT / "out/build" / preset)
     parser.add_argument("--game", type=Path, default=ROOT / "game")
     parser.add_argument("--profile", choices=PROFILES, default="default")
-    parser.add_argument("--backend", choices=["d3d12", "vulkan"], default="d3d12")
+    parser.add_argument("--backend", choices=["vulkan"] if LINUX else ["d3d12", "vulkan"],
+                        default="vulkan" if LINUX else "d3d12")
     parser.add_argument("--seconds", type=int, default=30)
     parser.add_argument("--frame-cap", type=int, help="Override the profile's frame cap (0–240)")
     parser.add_argument("--max-p95-ms", type=float,
                         help="Fail if any five-second window after warmup exceeds this p95")
+    parser.add_argument("--max-frame-ms", type=float,
+                        help="Fail if any logged window exceeds this longest frame time")
     parser.add_argument("--skip-intro", action="store_true")
     parser.add_argument("--playtest", action="store_true", help="Enable a SKATE1_PLAYTEST build")
     parser.add_argument("--seed-run", type=Path, help="Copy saves from a previous portable smoke run")
+    parser.add_argument("--seed-cache", type=Path,
+                        help="Copy userdata/cache from a previous portable smoke run")
     args = parser.parse_args()
     if args.frame_cap is not None and not 0 <= args.frame_cap <= 240:
         parser.error("--frame-cap must be between 0 and 240")
@@ -111,15 +168,19 @@ def main():
     if args.max_p95_ms is not None and (not math.isfinite(args.max_p95_ms)
                                         or args.max_p95_ms <= 0 or args.seconds < 20):
         parser.error("--max-p95-ms needs a positive threshold and at least 20 seconds")
+    if args.max_frame_ms is not None and (not math.isfinite(args.max_frame_ms)
+                                          or args.max_frame_ms <= 0 or args.seconds < 20):
+        parser.error("--max-frame-ms needs a positive threshold and at least 20 seconds")
     if not (args.game / "default.xex").is_file() or args.seconds < 10:
         parser.error("Provide an extracted game and at least 10 seconds")
     work = ROOT / "work"
     work.mkdir(exist_ok=True)
     run = Path(tempfile.mkdtemp(prefix=f"{args.backend}-{args.profile}-", dir=work))
     print(run, flush=True)
-    shutil.copy2(args.build / "skate1.exe", run)
-    for dll in args.build.glob("*.dll"):
-        shutil.copy2(dll, run)
+    executable = "skate1" if LINUX else "skate1.exe"
+    shutil.copy2(args.build / executable, run)
+    for library in args.build.glob("*.so" if LINUX else "*.dll"):
+        shutil.copy2(library, run)
     (run / "portable.txt").touch()
     if args.playtest:
         (run / "playtest.txt").touch()
@@ -129,7 +190,14 @@ def main():
         for folder in (args.seed_run / "userdata").iterdir():
             if folder.is_dir() and re.fullmatch(r"[0-9a-fA-F]{16}", folder.name):
                 shutil.copytree(folder, run / "userdata" / folder.name)
+    if args.seed_cache:
+        try:
+            seed_cache_from_portable(args.seed_cache, run)
+        except ValueError as err:
+            parser.error(str(err))
     settings = tomllib.loads((ROOT / "config/skate1.runtime.toml").read_text())
+    if LINUX:
+        settings = {k: v for k, v in settings.items() if not k.startswith("d3d12_")}
     settings.update(PROFILES[args.profile], game_data_root=args.game.resolve().as_posix(),
                     gpu_backend=args.backend, audio_stats=True, skate1_frame_stats=True,
                     skate1_skip_intro_logos=args.skip_intro, mnk_mouse=False)
@@ -139,7 +207,7 @@ def main():
                      for key, val in settings.items())
     (run / "skate1.toml").write_text(config, encoding="utf-8")
     (run / "initial.toml").write_text(config, encoding="utf-8")
-    proc = subprocess.Popen([run / "skate1.exe"], cwd=run)
+    proc = subprocess.Popen([run / executable], cwd=run)
     timed_out = False
     try:
         end = time.monotonic() + args.seconds
@@ -148,7 +216,10 @@ def main():
         survived = proc.poll() is None
     finally:
         if proc.poll() is None:
-            close_window(proc.pid)
+            if LINUX:
+                proc.terminate()  # SDL handles SIGTERM as a quit request.
+            else:
+                close_window(proc.pid)
             try:
                 proc.wait(timeout=15)
             except subprocess.TimeoutExpired:
@@ -158,9 +229,10 @@ def main():
     logs = "\n".join(p.read_text(encoding="utf-8", errors="replace")
                      for p in sorted((run / "logs").glob("*.log")))
     report = summarize(logs)
-    timing = pacing_summary(report["swaps"])
+    timing = pacing_summary(report["swaps"], logs)
+    hitch_ok = timing and "worst_frame_ms" in timing
     report.update(pacing=timing, frame_cap=settings.get("frame_rate_cap", 0),
-                  max_p95_ms=args.max_p95_ms)
+                  max_p95_ms=args.max_p95_ms, max_frame_ms=args.max_frame_ms)
     report.update(profile=args.profile, seconds=args.seconds, exited=proc.returncode,
                   expected_logos=expected_logos(settings) if args.skip_intro else [],
                   survived=survived, forced_shutdown=timed_out)
@@ -170,6 +242,8 @@ def main():
                             and not report["unknown_settings"] and not report["photo_timeouts"]
                             and (args.max_p95_ms is None or
                                  (timing and timing["worst_window_p95_ms"] <= args.max_p95_ms))
+                            and (args.max_frame_ms is None or
+                                 (hitch_ok and timing["worst_frame_ms"] <= args.max_frame_ms))
                             and report["skipped_logos"] == report["expected_logos"])
     (run / "report.json").write_text(json.dumps(report, indent=2))
     print(json.dumps(report, indent=2))
