@@ -25,6 +25,7 @@ jobs:
       - name: Fetch SDK submodules
         run: |
           git submodule update --init third_party/rexglue-sdk
+          python3 tools/apply_sdk.py
           cd third_party/rexglue-sdk
           # One at a time: a failed fetch stops a combined update early.
           for p in $(git config --file .gitmodules --get-regexp '\.path$' | awk '{print $2}'); do

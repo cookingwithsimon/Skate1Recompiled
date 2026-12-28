@@ -14,6 +14,7 @@ is produced locally and is ignored by git.
 
 Status: boots, intro videos, menus, audio, career start and Freeskate all work.
 See [NOTES.md](NOTES.md) for the boot log, fixes and how Skate 1 differs from Skate 2.
+See [PLAYTEST.md](PLAYTEST.md) for the integration settings, test commands and results.
 
 ## Building
 
@@ -23,6 +24,7 @@ Ninja, Python 3. ReXGlue requires Clang.
 ```bat
 git clone --recursive https://github.com/cookingwithsimon/Skate1Recompiled
 cd Skate1Recompiled
+python tools\apply_sdk.py
 
 rem 1. Extract your own ISO into game/
 powershell -ExecutionPolicy Bypass -File tools\extract_iso.ps1 -Iso "Skate. (USA).iso" -Out game
@@ -48,10 +50,11 @@ After the first build, codegen reruns on its own whenever its inputs change.
 `game_data_root` may be relative to the exe. A `portable.txt` beside the exe keeps
 saves in a `userdata` folder there.
 
-To make the intro movies skippable, create an empty `game/data/AllowMovieSkip.txt`
-(the game checks for it; the retail disc doesn't ship it).
+Set `skate1_skip_intro_logos = true` to skip both startup logos. The attract
+movie and story videos still play.
 
-To use an SDK checkout elsewhere, configure with `-DREXSDK_DIR=<path>`.
+To use an SDK checkout elsewhere, apply the same patch there before configuring
+with `-DREXSDK_DIR=<path>`.
 
 ### macOS (Apple Silicon, untested)
 
@@ -65,6 +68,7 @@ brew install llvm cmake ninja python molten-vk vulkan-loader
 git clone https://github.com/cookingwithsimon/Skate1Recompiled
 cd Skate1Recompiled
 git submodule update --init third_party/rexglue-sdk
+python3 tools/apply_sdk.py
 cd third_party/rexglue-sdk
 for p in $(git config --file .gitmodules --get-regexp '\.path$' | awk '{print $2}'); do
   git submodule update --init --recursive "$p"
@@ -93,6 +97,10 @@ next to the `skate1` binary. Copy `config/skate1.runtime.toml` there as
 `game_data_root` at it. The `d3d12_*` settings are ignored on macOS.
 
 ## SDK
+
+The integration branch keeps the submodule at `a667bdbd`. The setup command
+applies [the SDK changes](patches/rexglue-0.10-skate1.patch) locally. Git will
+report a modified submodule after setup. Running the command again is safe.
 
 `third_party/rexglue-sdk` is upstream rexglue-sdk v0.10.0 with the rexglue-skate3
 fork (102 commits on v0.8.0) merged on top, plus the fixes this port needs, which

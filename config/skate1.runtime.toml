@@ -41,9 +41,38 @@ vsync = true
 depth_float24_convert_in_pixel_shader = true
 depth_float24_round = true
 clear_memory_page_state = true
-# Off for now: the game resolves the photo target every frame, so forcing its
-# readback (983040) drains the GPU every frame and halves FPS on SDK 0.10.
-# MAG cover / saved photos may be black until a non-stalling readback lands.
+# Keep the permanent GPU copy disabled. Auto requests the photo target only
+# during capture. 'always' is a slow compatibility fallback, 'off' disables it.
 readback_resolve_force_length = 0
+skate1_photo_readback = 'auto'
 draw_resolution_scale_x = 1
 draw_resolution_scale_y = 1
+
+# Optional performance settings. Single-pass rendering trades 4x MSAA for speed.
+scene_msaa_off = false
+frame_rate_cap = 0
+# For 60 presentations per second on a 120 Hz display set the guest rate
+# to 120.0, enable half rate and leave the independent cap at 0.
+video_mode_refresh_rate = 60.0
+skate1_vsync_half_rate = false
+skate1_frame_stats = false
+
+# Camera and post-processing. Keep the original framing at the defaults.
+skate1_skip_intro_logos = false
+skate1_fisheye = true
+skate1_bloom = true
+skate1_field_of_view = 60.0
+skate1_camera_distance_scale = 1.0
+skate1_camera_height_offset = 0.0
+skate1_ultrawide = false
+skate1_aspect_ratio = 0.0
+skate1_ultrawide_hud_16_9 = true
+# Optional overrides for non-Xbox controllers and sharper angled textures.
+# input_backend = 'sdl'
+# anisotropic_override = 5
+left_stick_deadzone_percentage = 0.0
+right_stick_deadzone_percentage = 0.0
+hid_rumble_enabled = true
+audio_force_stereo = false
+audio_smooth_credits = false
+audio_stats = false

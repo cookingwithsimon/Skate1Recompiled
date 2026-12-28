@@ -13,6 +13,14 @@ if(NOT REXSDK_DIR AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/third_party/rexglue-sd
     set(REXSDK_DIR "${CMAKE_CURRENT_SOURCE_DIR}/third_party/rexglue-sdk" CACHE PATH "Path to rexglue-sdk source tree")
 endif()
 
+if(REXSDK_DIR AND EXISTS "${REXSDK_DIR}/include/rex/system/gpu_plugin.h")
+    file(STRINGS "${REXSDK_DIR}/include/rex/system/gpu_plugin.h" SKATE1_CAPTURE_API
+         REGEX "void SetCaptureResolveLength")
+    if(NOT SKATE1_CAPTURE_API)
+        message(FATAL_ERROR "The SDK needs the Skate 1 integration patch. Run python tools/apply_sdk.py from the project root before configuring.")
+    endif()
+endif()
+
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/generated/rexglue.cmake")
     include(generated/rexglue.cmake)
 else()
@@ -32,6 +40,13 @@ endif()
 # Sources
 set(SKATE1_SOURCES
     src/main.cpp
+    src/frame_cap.cpp
+    src/scene_tiling.cpp
+    src/skate1_camera.cpp
+    src/skate1_intro_fx.cpp
+    src/skate1_photo_readback.cpp
+    src/skate1_present_interval.cpp
+    src/skate1_ultrawide.cpp
 )
 
 # Exe/window icon. The icon is the game's cover art, so it is not committed:
@@ -50,6 +65,32 @@ endif()
 # Since SDK 0.10 the Xenos GPU emulation is a runtime-loaded plugin; this stages
 # rexgpu-xenos next to the exe (the runtime config selects it via gpu_plugin).
 rexglue_setup_target(skate1 GPU_PLUGINS xenos)
+
+option(SKATE1_PLAYTEST "Enable local portable test pad and guest frame capture" OFF)
+if(SKATE1_PLAYTEST)
+    target_sources(skate1 PRIVATE tests/playtest.cpp)
+    target_compile_definitions(skate1 PRIVATE SKATE1_PLAYTEST)
+endif()
+
+if(TARGET unit_tests)
+    enable_testing()
+    add_executable(photo_readback_test tests/photo_readback_test.cpp)
+    add_executable(photo_hooks_test tests/photo_hooks_test.cpp)
+    add_dependencies(photo_hooks_test skate1_codegen)
+    target_include_directories(photo_hooks_test PRIVATE . src generated/default)
+    target_link_libraries(photo_hooks_test PRIVATE rex::runtime)
+    rexglue_apply_target_settings(photo_hooks_test)
+    set_target_properties(photo_hooks_test PROPERTIES
+        RUNTIME_OUTPUT_DIRECTORY "$<TARGET_FILE_DIR:rexruntime>")
+    add_test(NAME skate1.photo_hooks COMMAND photo_hooks_test)
+    add_test(NAME skate1.photo_readback COMMAND photo_readback_test)
+    target_sources(unit_tests PRIVATE
+        tests/skate1_hooks_test.cpp
+        src/skate1_intro_fx.cpp
+        src/skate1_ultrawide.cpp
+    )
+    target_include_directories(unit_tests PRIVATE src)
+endif()
 
 # The SDK writes librexruntime into its own out/<platform> folder, but the host
 # only looks next to itself (@loader_path / $ORIGIN). Windows stages it via

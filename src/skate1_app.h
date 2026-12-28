@@ -7,6 +7,15 @@
 #include <rex/filesystem.h>
 #include <rex/rex_app.h>
 
+#include "skate1_ultrawide.h"
+#include "skate1_photo_readback.h"
+
+// skate1_present_interval.cpp
+void Skate1InitializePresentInterval();
+#ifdef SKATE1_PLAYTEST
+void Skate1StartPlaytest(rex::Runtime* runtime);
+#endif
+
 class Skate1App : public rex::ReXApp {
  public:
   using rex::ReXApp::ReXApp;
@@ -21,9 +30,7 @@ class Skate1App : public rex::ReXApp {
   // void OnPostInitLogging() override {}
   // void OnPreSetup(rex::RuntimeConfig& config) override {}
   // void OnLoadXexImage(std::string& xex_image) override {}
-  // void OnPostSetup() override {}
   // void OnCreateDialogs(rex::ui::ImGuiDrawer* drawer) override {}
-  // void OnShutdown() override {}
   // Portable layout: a relative (or missing) game_data_root resolves next to
   // the exe instead of the working directory, and a portable.txt beside the
   // exe keeps saves and caches in the exe folder too.
@@ -36,5 +43,19 @@ class Skate1App : public rex::ReXApp {
       paths.user_data_root = exe_dir / "userdata";
       paths.cache_root = paths.user_data_root / "cache";
     }
+    // Early, before the presenter reads present_letterbox.
+    Skate1UltrawideConfigure();
   }
+
+  // XEX is loaded and mapped; the guest has not started yet.
+  void OnPostSetup() override {
+    Skate1UltrawideApplyGuestPatches();
+    Skate1InitializePresentInterval();
+    Skate1InitializePhotoReadback();
+#ifdef SKATE1_PLAYTEST
+    Skate1StartPlaytest(runtime());
+#endif
+  }
+
+  void OnShutdown() override { Skate1ShutdownPhotoReadback(); }
 };

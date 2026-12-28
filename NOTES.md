@@ -153,12 +153,13 @@ crashes into the front end, then free skate, as with Skate 2.
 - A resolve census showed no new target when a photo is taken: the game reads the
   640x360 target that is already resolved 4x per frame (postfx chain). The patched
   SDK adds `readback_resolve_force_length` (D3D12 + Vulkan, no logging). Resolves
-  of exactly that length are read back synchronously. skate1.toml sets 983040.
+  of exactly that length are read back synchronously when enabled.
   No other resolve in the census has that length (framebuffer ones are 0x398000).
-- Cost: 4 GPU drains per frame. The FPS overlay's "wait" goes from 0 to about
-  4-6 ms. That still held 60 FPS at 1x and 2x on the dev machine. A follow-up
-  could arm it only around the photo grab (like Skate 3's TakePhoto hooks)
-  to make it free.
+- The original permanent override cost four GPU drains per frame. The integration
+  build leaves it at zero. In `auto` mode a pending photo requests 983040 bytes
+  through a separate SDK override. The callback waits two frames and releases
+  the override after capture, cancellation, timeout or shutdown. See [the test
+  notes](PLAYTEST.md) for the D3D12 and Vulkan results.
 
 ## Portable test build
 

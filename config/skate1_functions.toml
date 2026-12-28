@@ -507,3 +507,117 @@ longjmp_address = 0x82E48B60
 
 # Empty callbacks (a lone blr) built with lis/addi; the register rule above skips them.
 "0x8242B3E0" = {}
+
+# ============================================================================
+# QoL mid-asm hooks (qol-test). Implementations in src/skate1_*.cpp.
+# ============================================================================
+
+# Skate 1 QoL: skip intro logos, toggle fisheye warp, toggle bloom.
+
+# --- Skip intro logos -------------------------------------------------------
+# 0x824685C4 is `bl 0x8242D228` (MoviePlayer::Play(name, ..., autostart=1, volume))
+# inside the generic "play movie N" controller function 0x82468430. r31 holds the
+# movie index (mr r31,r4 at 0x82468440, never rewritten). Index 0 = EAHD_Bumper,
+# 1 = Skate_EA_Intro (movie table at 0x8309E730). When the hook returns true the
+# call is skipped; the controller then sees the player not playing on its next
+# update (0x82468330: player+0x1F8 == 0 -> state 4) and the boot state advances.
+[[midasm_hook]]
+address = 0x824685C4
+name = "Skate1SkipIntroLogoHook"
+registers = ["r31"]
+jump_address_on_true = 0x824685C8
+
+# --- Fisheye warp / bloom ---------------------------------------------------
+# 0x82743320 is `mr r27, r4` in the post-process render function 0x827432E0.
+# r4 = post-fx flags; the normal gameplay caller (0x8274B390) passes 0xF,
+# the front-end path passes 0x10. Bit 0x2 gates the bloom pass (0x827433E4)
+# and g_bBloom (0x82741034); bit 0x8 gates the fisheye warp shader constants
+# (0x82740E98: when clear the game writes its own neutral "no warp" values).
+# The hook clears those bits before they are copied into r27.
+[[midasm_hook]]
+address = 0x82743320
+name = "Skate1PostFxFlagsHook"
+registers = ["r4"]
+
+
+# HUD/menus stay 16:9: widen the ortho of the 2D camera ([0x83170A5C]+0x1600),
+# built once in sub_8242B040: f1/f2 = left/right passed to sub_8274F5A0.
+[[midasm_hook]]
+address = 0x8242B148          # bl 0x8274F5A0
+name = "Skate1UltrawideHudOrthoHook"
+registers = ["f1", "f2"]
+
+# Full-screen colour quad (fades/clears) in sub_8242B660: stretch x of the 4 verts at r5.
+[[midasm_hook]]
+address = 0x8242B738          # bl 0x824250D8
+name = "Skate1UltrawideFullscreenQuadHook"
+registers = ["r5"]
+
+# OPTIONAL: use these two INSTEAD of the OnPostSetup data write to 0x82191258
+# (no .rdata write; aspect can be changed live).
+# [[midasm_hook]]
+# address = 0x8274F250        # lfd f0,0x1258(r4)   (sub_8274F1B0, perspective)
+# name = "Skate1UltrawideProjAspectHook"
+# registers = ["f0"]
+# after_instruction = true
+#
+# [[midasm_hook]]
+# address = 0x827403B8        # lfd f12,0x1258(r11) (sub_82740190, fov-extents vector)
+# name = "Skate1UltrawideFovExtentsAspectHook"
+# registers = ["f12"]
+# after_instruction = true
+
+# Skate 1 QoL: skating camera field of view, follow distance, height.
+# All addresses are Skate 1 guest addresses (image base 0x82000000), static analysis.
+
+# --- 1. Render FOV + height (main view) --------------------------------------
+# sub_823ABBC8 = CameraManager "refresh view slots": for each active view slot
+# (mgr+0x10 + i*0xD0, CameraState layout) it copies the state of GameCamera
+# [slot+0xC0] with sub_823AB750 (CameraState::operator=). Those slots are what
+# sub_826EBEA0 hands to the render thread; the main view projection reads
+# state+0xA0 as FOV in degrees (sub_826ECA58 -> 0x8274B7E4 fmuls by pi/180 ->
+# perspective builder sub_8274F1B0). The camera-to-world transform is at
+# state+0x00 (position row +0x30) and a second transform at +0x40 (row +0x70).
+# 0x823ABC24 is `lbz r11,0(r31)` right after `bl 0x823AB750` (the copy).
+# Registers here: r29 = CameraManager, r30 = slot index, r31 = slot state + 0xC8.
+[[midasm_hook]]
+address = 0x823ABC24
+name = "Skate1CameraViewSlotHook"
+registers = ["r29", "r30", "r31"]
+
+# --- 2. Same FOV on the BasicCamera (keeps culling/marker helpers consistent) -
+# CameraManager::Update sub_823AB048: 0x823AB10C is `lfs f1,0xA0(r30)` (r30 =
+# front GameCamera), then BasicCamera vtable slot 0x30 (= sub_8239FF88,
+# stfs f1,0x14(r3), BasicCamera::SetFOV) is called with f1. Hook after the load.
+[[midasm_hook]]
+address = 0x823AB10C
+name = "Skate1CameraBasicFovHook"
+registers = ["f1", "r30"]
+after_instruction = true
+
+# --- 3. Follow distance (shot ArmLength) --------------------------------------
+# GameCamera update sub_823B2940: 0x823B2BBC loads the current shot's ArmLength
+# (shot property table [0x831AB158]+0xC, value at +0x18) into f0, and
+# 0x823B2BC0 `stfs f0,0x1D0(r10)` stores it into the LogicalCameraPositioner
+# (r10 = [GameCamera+0x4A24]). The positioner update sub_823B94E8 (called at
+# 0x823B2D48, no other call in between) copies +0x1D0 into the collision-avoidance
+# block ([pos+0xF8]+0x160), so walls still pull the camera in.
+[[midasm_hook]]
+address = 0x823B2BC0
+name = "Skate1CameraArmLengthHook"
+registers = ["f0", "r10"]
+
+#
+# Optional: Skate 1 counterpart of the Skate 2 Xenia "60 FPS" patch
+# (S2 0x8232D4E8 lwz r11,0x351C(r31) -> li r11,1).
+# Skate 1 D3D swap sub_82CCB9F0: 0x82CCBAA4 lwz r10,0x3504(r31)  ; dev->PresentInterval
+# The next instructions map 0/1 -> 1 vblank, 2 -> 2, 4 -> 3, 0x80000000 -> immediate.
+# The hook runs after the load and can replace r10. It does nothing unless the cvar
+# skate1_vsync_half_rate is true (then interval 2 = 60 FPS at 120 Hz).
+# Game speed does NOT depend on this: the sim is paced by a 60 Hz heartbeat timer.
+
+[[midasm_hook]]
+address = 0x82CCBAA4
+name = "Skate1PresentIntervalHook"
+registers = ["r10"]
+after_instruction = true

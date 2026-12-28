@@ -10,6 +10,7 @@ iso_listing.txt
 
 # Build/run logs and local config
 *.log
+__pycache__/
 CMakeUserPresets.json
 
 # Cover-art icon (EA artwork) stays local

@@ -1,0 +1,1836 @@
+diff --git a/include/rex/audio/audio_system.h b/include/rex/audio/audio_system.h
+index 33fd32c..8aac4f9 100644
+--- a/include/rex/audio/audio_system.h
++++ b/include/rex/audio/audio_system.h
+@@ -93,7 +93,7 @@ class AudioSystem : public system::IAudioSystem {
+   std::unique_ptr<rex::thread::Event> shutdown_event_;
+   rex::thread::WaitHandle* wait_handles_[kMaximumClientCount + 1];
+ 
+-  bool paused_ = false;
++  std::atomic<bool> paused_ = {false};
+   rex::thread::Fence pause_fence_;
+   std::unique_ptr<rex::thread::Event> resume_event_;
+ };
+diff --git a/include/rex/audio/credit_smoother.h b/include/rex/audio/credit_smoother.h
+new file mode 100644
+index 0000000..13dfd3f
+--- /dev/null
++++ b/include/rex/audio/credit_smoother.h
+@@ -0,0 +1,98 @@
++/**
++ * @file        rex/audio/credit_smoother.h
++ * @brief       Spreads bursts of freed audio frames over the frame period
++ *
++ * @copyright   Copyright (c) 2026 Tom Clay
++ * @license     BSD 3-Clause License
++ */
++
++#pragma once
++
++#include <algorithm>
++#include <chrono>
++#include <condition_variable>
++#include <cstdint>
++#include <functional>
++#include <mutex>
++#include <thread>
++#include <utility>
++
++namespace rex::audio {
++
++// Hands credits to the guest about one frame period apart from its own thread,
++// however many a device callback frees at once. Destroying it stops the thread
++// promptly and drops the credits still pending.
++class CreditSmoother {
++ public:
++  // With more than this pending, credits go out two at a time, so a device
++  // clock slightly faster than the host's can't grow the backlog.
++  static constexpr uint32_t kBacklogThreshold = 4;
++
++  // Called on the smoother's thread. Returns false if the credits could not be
++  // released, in which case they stay pending for the next period.
++  using ReleaseFn = std::function<bool(uint32_t credits)>;
++
++  CreditSmoother(std::chrono::nanoseconds period, ReleaseFn release)
++      : period_(period), release_(std::move(release)), thread_([this] { Main(); }) {}
++
++  ~CreditSmoother() {
++    {
++      std::lock_guard<std::mutex> lock(mutex_);
++      stopping_ = true;
++    }
++    cv_.notify_one();
++    thread_.join();
++  }
++
++  CreditSmoother(const CreditSmoother&) = delete;
++  CreditSmoother& operator=(const CreditSmoother&) = delete;
++
++  void Add(uint32_t credits) {
++    {
++      std::lock_guard<std::mutex> lock(mutex_);
++      pending_ += credits;
++    }
++    cv_.notify_one();
++  }
++
++  uint32_t pending() const {
++    std::lock_guard<std::mutex> lock(mutex_);
++    return pending_;
++  }
++
++ private:
++  void Main() {
++    using Clock = std::chrono::steady_clock;
++    auto next = Clock::now();
++    std::unique_lock<std::mutex> lock(mutex_);
++    while (true) {
++      cv_.wait(lock, [this] { return stopping_ || pending_; });
++      if (stopping_) {
++        return;
++      }
++      // Up to one period of lateness is made up; an idle stretch is not.
++      next = std::max(next + period_, Clock::now() - period_);
++      if (cv_.wait_until(lock, next, [this] { return stopping_; })) {
++        return;
++      }
++      const uint32_t count = std::min(pending_, pending_ > kBacklogThreshold ? 2u : 1u);
++      lock.unlock();
++      const bool released = release_(count);
++      lock.lock();
++      if (released) {
++        pending_ -= count;
++      }
++    }
++  }
++
++  const std::chrono::nanoseconds period_;
++  const ReleaseFn release_;
++  mutable std::mutex mutex_;
++  std::condition_variable cv_;
++  uint32_t pending_ = 0;
++  bool stopping_ = false;
++  // Last: starts once everything above is constructed.
++  std::thread thread_;
++};
++
++}  // namespace rex::audio
+diff --git a/include/rex/audio/flags.h b/include/rex/audio/flags.h
+index c2f70ba..5c441f2 100644
+--- a/include/rex/audio/flags.h
++++ b/include/rex/audio/flags.h
+@@ -14,4 +14,5 @@
+ #include <rex/cvar.h>
+ 
+ REXCVAR_DECLARE(bool, audio_mute);
++REXCVAR_DECLARE(bool, audio_stats);
+ REXCVAR_DECLARE(bool, ffmpeg_verbose);
+diff --git a/include/rex/audio/sdl/sdl_audio_driver.h b/include/rex/audio/sdl/sdl_audio_driver.h
+index 67064f8..600f2cc 100644
+--- a/include/rex/audio/sdl/sdl_audio_driver.h
++++ b/include/rex/audio/sdl/sdl_audio_driver.h
+@@ -13,11 +13,13 @@
+ 
+ #include <condition_variable>
+ #include <cstdint>
++#include <memory>
+ #include <mutex>
+ #include <queue>
+ #include <stack>
+ 
+ #include <rex/audio/audio_driver.h>
++#include <rex/audio/credit_smoother.h>
+ #include <rex/thread.h>
+ 
+ #include <SDL3/SDL.h>
+@@ -46,6 +48,10 @@ class SDLAudioDriver : public AudioDriver {
+   // number of credits actually released to the guest.
+   uint64_t ReleasePacedCredits(uint32_t new_credits);
+ 
++  // Hands credits to the guest, through the smoother when it runs. Returns
++  // false if the guest's semaphore refused them.
++  bool ReleaseToGuest(uint32_t credits);
++
+   rex::thread::Semaphore* semaphore_ = nullptr;
+ 
+   SDL_AudioStream* sdl_stream_ = nullptr;
+@@ -72,6 +78,9 @@ class SDLAudioDriver : public AudioDriver {
+   uint64_t pace_last_ns_ = 0;
+   uint64_t pace_deferred_credits_ = 0;
+ 
++  // Set only if audio_smooth_credits was on when the device opened.
++  std::unique_ptr<CreditSmoother> smoother_;
++
+   // audio_stats window counters - only touched on the SDL audio thread.
+   uint64_t stats_window_start_ns_ = 0;
+   uint64_t stats_last_callback_ns_ = 0;
+diff --git a/include/rex/audio/xma/context.h b/include/rex/audio/xma/context.h
+index 7967390..cac60c7 100644
+--- a/include/rex/audio/xma/context.h
++++ b/include/rex/audio/xma/context.h
+@@ -227,6 +227,10 @@ class XmaContext {
+   bool is_allocated() { return is_allocated_.load(std::memory_order_acquire); }
+   bool is_enabled() { return is_enabled_.load(std::memory_order_acquire); }
+ 
++  // Times, over all contexts, that a one-packet stream's read offset pointed
++  // past its buffer and decoding moved on to the packet in the other buffer.
++  static uint64_t stream_packet_advances();
++
+   void set_is_allocated(bool is_allocated) {
+     is_allocated_.store(is_allocated, std::memory_order_release);
+   }
+diff --git a/include/rex/graphics/pipeline/texture/cache.h b/include/rex/graphics/pipeline/texture/cache.h
+index 2f6a5a8..3a496c1 100644
+--- a/include/rex/graphics/pipeline/texture/cache.h
++++ b/include/rex/graphics/pipeline/texture/cache.h
+@@ -660,6 +660,21 @@ class TextureCache {
+ 
+   std::unordered_map<TextureKey, std::unique_ptr<Texture>, TextureKey::Hasher> textures_;
+ 
++  // Direct-mapped cache of recent FindOrCreateTexture results in front of
++  // textures_, keyed by the requested key: titles switch textures on nearly
++  // every draw, and the hashed map lookup was a notable part of the GPU
++  // thread's time. Only used without resolution scaling (where the requested
++  // key maps to the same texture as long as it exists); cleared whenever a
++  // texture is destroyed.
++  struct RecentTexture {
++    TextureKey key;
++    Texture* texture = nullptr;
++  };
++  static constexpr uint32_t kRecentTextureCountLog2 = 10;
++  std::unique_ptr<RecentTexture[]> recent_textures_;
++  static uint32_t RecentTextureIndex(const TextureKey& key);
++  void ClearRecentTextures();
++
+   uint64_t textures_total_host_memory_usage_ = 0;
+ 
+   Texture* texture_used_first_ = nullptr;
+diff --git a/include/rex/input/input_system.h b/include/rex/input/input_system.h
+index 6563bf3..be3cb02 100644
+--- a/include/rex/input/input_system.h
++++ b/include/rex/input/input_system.h
+@@ -11,7 +11,12 @@
+  */
+ 
+ #include <functional>
++#include <array>
++#include <atomic>
++#include <bitset>
+ #include <memory>
++#include <mutex>
++#include <utility>
+ #include <vector>
+ 
+ #include <rex/input/device_assignment.h>
+@@ -54,15 +59,40 @@ class InputSystem : public system::IInputSystem {
+   X_RESULT SetState(uint32_t user_index, X_INPUT_VIBRATION* vibration);
+   X_RESULT GetKeystroke(uint32_t user_index, uint32_t flags, X_INPUT_KEYSTROKE* out_keystroke);
+ 
++  /// While any blocker is held the guest reads a neutral pad. Buttons still
++  /// held when the last one drops stay masked until released, so the press
++  /// that dismissed the dialog does not also reach the game.
++  void AddUIInputBlocker();
++  void RemoveUIInputBlocker();
++
++  bool GetVibrationEnabled() const;
++  void ToggleVibration();
++
++  std::bitset<kMaxGuestUsers> GetConnectedUsers() const { std::lock_guard lock(poll_mutex_); return connected_users_; }
++  /// Guest user whose device most recently produced a button press.
++  uint32_t GetLastUsedUser() const { std::lock_guard lock(poll_mutex_); return last_used_user_; }
++
+  private:
++  X_RESULT ReadState(uint32_t user_index, X_INPUT_STATE* out_state);
+   /// Re-enumerates every driver and notifies the assignment when the set
+-  /// changed.
++  /// changed. The caller holds poll_mutex_ through the entire guest request.
+   void RefreshDevices();
+   InputDriver* DriverForDevice(DeviceId id);
+   const DeviceInfo* DeviceInfoFor(DeviceId id) const;
++  /// The device that speaks for a user, preferring the one most recently in
++  /// the player's hands.
++  DeviceId ChooseDeviceForUser(uint32_t user_index) const;
++
++  void UpdateConnectedUser(uint32_t user_index, bool connected);
++  void AdjustDeadzoneLevels(X_INPUT_GAMEPAD* gamepad) const;
+ 
+   rex::ui::Window* window_ = nullptr;
+ 
++  // Guest threads may poll and rumble concurrently. Keep enumeration, assignment,
++  // device pointers, and active-device tracking in one transaction. Driver/window
++  // setup and shutdown remain lifecycle operations outside guest polling.
++  mutable std::recursive_mutex poll_mutex_;
++
+   std::vector<std::unique_ptr<InputDriver>> drivers_;
+   std::function<bool()> active_callback_ = nullptr;
+   std::function<void()> menu_chord_callback_ = nullptr;
+@@ -75,10 +105,16 @@ class InputSystem : public system::IInputSystem {
+   // does not renumber pad two.
+   std::vector<DeviceInfo> devices_;
+   std::vector<InputDriver*> device_owners_;
++
++  std::bitset<kMaxGuestUsers> connected_users_;
++  uint32_t last_used_user_ = 0;
++  std::atomic<int> ui_input_blockers_{0};
++  // Masked out per user until the guest sees them released.
++  std::array<uint16_t, kMaxGuestUsers> consumed_buttons_ = {};
+ };
+ 
+-/// Create a default InputSystem with SDL + NOP drivers.
++/// Create a default InputSystem with SDL + MnK + NOP drivers.
+ /// In tool mode, only the NOP driver is added.
+ std::unique_ptr<InputSystem> CreateDefaultInputSystem(bool tool_mode);
+ 
+-}  // namespace rex::input
++}  // namespace rex::input
+\ No newline at end of file
+diff --git a/include/rex/system/gpu_plugin.h b/include/rex/system/gpu_plugin.h
+index 453c210..32891d3 100644
+--- a/include/rex/system/gpu_plugin.h
++++ b/include/rex/system/gpu_plugin.h
+@@ -28,6 +28,11 @@
+ 
+ namespace rex::system {
+ 
++// Process-local capture request shared by the app and the GPU plugin.
++// Independent of the user's persistent resolve settings.
++void SetCaptureResolveLength(int32_t bytes);
++int32_t CaptureResolveLength();
++
+ // Bump on any change to GpuCreateInfo or to the IGraphicsSystem interface.
+ inline constexpr uint32_t kGpuPluginAbiVersion = 1;
+ 
+diff --git a/src/audio/audio_system.cpp b/src/audio/audio_system.cpp
+index da8bc38..8702a0e 100644
+--- a/src/audio/audio_system.cpp
++++ b/src/audio/audio_system.cpp
+@@ -153,6 +153,15 @@ void AudioSystem::WorkerThreadMain() {
+   // Main run loop.
+   uint32_t diag_pump_count = 0;
+   while (worker_running_) {
++    // Checked every pass, not only when shutdown_event_ is reported: WaitAny
++    // returns the lowest signaled handle and the event is the last one, so a
++    // client that always has credits would keep Pause() waiting forever.
++    if (paused_) {
++      pause_fence_.Signal();
++      thread::Wait(resume_event_.get(), false);
++      continue;
++    }
++
+     // These handles signify the number of submitted samples. Once we reach
+     // 64 samples, we wait until our audio backend releases a semaphore
+     // (signaling a sample has finished playing)
+@@ -170,12 +179,7 @@ void AudioSystem::WorkerThreadMain() {
+     }
+ 
+     if (result.first == thread::WaitResult::kSuccess && result.second == kMaximumClientCount) {
+-      // Shutdown event signaled.
+-      if (paused_) {
+-        pause_fence_.Signal();
+-        thread::Wait(resume_event_.get(), false);
+-      }
+-
++      // Shutdown or pause requested: the top of the loop handles both.
+       continue;
+     }
+ 
+@@ -260,6 +264,10 @@ void AudioSystem::Shutdown() {
+ 
+   worker_running_ = false;
+   shutdown_event_->Set();
++  if (paused_.exchange(false)) {
++    // A paused worker only waits for this event.
++    resume_event_->Set();
++  }
+   if (worker_thread_) {
+     // The worker may be stuck inside a guest callback that is itself blocked on
+     // guest objects (e.g. KeWaitForMultipleObjects), so terminating is the last
+@@ -444,7 +452,9 @@ void AudioSystem::Pause() {
+   shutdown_event_->Set();
+   pause_fence_.Wait();
+ 
+-  xma_decoder_->Pause();
++  if (xma_decoder_) {
++    xma_decoder_->Pause();
++  }
+ }
+ 
+ void AudioSystem::Resume() {
+@@ -455,7 +465,9 @@ void AudioSystem::Resume() {
+ 
+   resume_event_->Set();
+ 
+-  xma_decoder_->Resume();
++  if (xma_decoder_) {
++    xma_decoder_->Resume();
++  }
+ }
+ 
+ }  // namespace rex::audio
+diff --git a/src/audio/sdl/sdl_audio_driver.cpp b/src/audio/sdl/sdl_audio_driver.cpp
+index 8854319..13786b2 100644
+--- a/src/audio/sdl/sdl_audio_driver.cpp
++++ b/src/audio/sdl/sdl_audio_driver.cpp
+@@ -20,6 +20,7 @@
+ #include <rex/audio/downmix.h>
+ #include <rex/audio/flags.h>
+ #include <rex/audio/sdl/sdl_audio_driver.h>
++#include <rex/audio/xma/context.h>
+ #include <rex/cvar.h>
+ #include <rex/dbg.h>
+ #include <rex/logging.h>
+@@ -49,6 +50,19 @@ REXCVAR_DEFINE_INT32(audio_device_sample_frames, 0, "Audio",
+                      "hiccups better - try this against crackling, especially on Linux.")
+     .range(0, 8192);
+ 
++REXCVAR_DEFINE_BOOL(audio_force_stereo, false, "Audio",
++                    "Open the audio device in stereo and fold the guest's 5.1 mix ourselves, even "
++                    "when the device reports more channels. For stereo speakers exposed as a "
++                    "surround sink (the Steam Deck's), whose system downmix can clip.")
++    .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
++
++REXCVAR_DEFINE_BOOL(audio_smooth_credits, false, "Audio",
++                    "Hand the guest the frames the device consumed one per frame period (5.3 ms) "
++                    "instead of all at once. Try this against crackling on a device with a large "
++                    "period (e.g. 1024 samples), which frees several frames at a time and makes "
++                    "the guest mix them back to back.")
++    .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
++
+ namespace {
+ 
+ uint64_t AudioNowNs() {
+@@ -114,7 +128,7 @@ bool SDLAudioDriver::Initialize() {
+ 
+   // A 1-channel device gets the stereo fold too, then SDL collapses to mono.
+   // Handing it a 6ch stream instead would use SDL's own downmix.
+-  if (obtained_spec.channels <= 2) {
++  if (obtained_spec.channels <= 2 || REXCVAR_GET(audio_force_stereo)) {
+     SDL_DestroyAudioStream(sdl_stream_);
+     sdl_stream_ = nullptr;
+     desired_spec.channels = 2;
+@@ -140,6 +154,13 @@ bool SDLAudioDriver::Initialize() {
+               device_name ? device_name : "?", obtained_spec.channels, obtained_spec.freq,
+               static_cast<uint32_t>(obtained_spec.format), static_cast<int>(sdl_device_channels_));
+ 
++  if (REXCVAR_GET(audio_smooth_credits)) {
++    smoother_ = std::make_unique<CreditSmoother>(
++        std::chrono::nanoseconds(uint64_t(channel_samples_) * 1000000000ull / frame_frequency_),
++        [this](uint32_t credits) { return semaphore_->Release(int(credits), nullptr); });
++    REXAPU_INFO("audio_smooth_credits: releasing guest audio credits one per frame period");
++  }
++
+   if (!SDL_ResumeAudioDevice(sdl_device)) {
+     REXAPU_ERROR("SDL_ResumeAudioDevice() failed: {}", SDL_GetError());
+     return false;
+@@ -197,6 +218,9 @@ void SDLAudioDriver::Shutdown() {
+     SDL_DestroyAudioStream(sdl_stream_);
+     sdl_stream_ = nullptr;
+   }
++  // After the stream, whose callback uses it, and before the owner drains or
++  // destroys the semaphore.
++  smoother_.reset();
+   if (sdl_initialized_) {
+     SDL_QuitSubSystem(SDL_INIT_AUDIO);
+     sdl_initialized_ = false;
+@@ -343,13 +367,15 @@ void SDLAudioDriver::SDLCallback(void* userdata, SDL_AudioStream* stream, int ad
+       REXAPU_INFO(
+           "Audio stats ({:.1f}s): callbacks={} frames={} ({:.1f}/s, real-time={:.1f}/s) "
+           "silence_chunks={} queue_depth={}..{} deferred_credits={} allowance={:.1f} "
+-          "max_callback_gap={}ms",
++          "max_callback_gap={}ms smoothed_pending={} xma_packet_advances={}",
+           window_s, driver->stats_callbacks_, driver->stats_frames_,
+           double(driver->stats_frames_) / window_s,
+           double(frame_frequency_) / double(channel_samples_), driver->stats_silence_chunks_,
+           driver->stats_queue_min_ == SIZE_MAX ? 0 : driver->stats_queue_min_,
+           driver->stats_queue_max_, driver->pace_deferred_credits_,
+-          driver->pace_allowance_frames_, driver->stats_max_callback_gap_ns_ / 1000000ull);
++          driver->pace_allowance_frames_, driver->stats_max_callback_gap_ns_ / 1000000ull,
++          driver->smoother_ ? driver->smoother_->pending() : 0u,
++          XmaContext::stream_packet_advances());
+       driver->stats_window_start_ns_ = now_ns;
+       driver->stats_callbacks_ = 0;
+       driver->stats_frames_ = 0;
+@@ -397,7 +423,7 @@ uint64_t SDLAudioDriver::ReleasePacedCredits(uint32_t new_credits) {
+     releasable = std::min(releasable, uint64_t(pace_allowance_frames_));
+   }
+   if (releasable) {
+-    auto ret = semaphore_->Release(int(releasable), nullptr);
++    auto ret = ReleaseToGuest(uint32_t(releasable));
+     assert_true(ret);
+     if (!ret) {
+       return 0;
+@@ -411,4 +437,12 @@ uint64_t SDLAudioDriver::ReleasePacedCredits(uint32_t new_credits) {
+   return releasable;
+ }
+ 
++bool SDLAudioDriver::ReleaseToGuest(uint32_t credits) {
++  if (smoother_) {
++    smoother_->Add(credits);
++    return true;
++  }
++  return semaphore_->Release(int(credits), nullptr);
++}
++
+ }  // namespace rex::audio::sdl
+diff --git a/src/audio/xma_context.cpp b/src/audio/xma_context.cpp
+index 7ac353c..85fff8b 100644
+--- a/src/audio/xma_context.cpp
++++ b/src/audio/xma_context.cpp
+@@ -10,9 +10,11 @@
+ */
+ 
+ #include <algorithm>
++#include <atomic>
+ #include <cstring>
+ #include <tuple>
+ 
++#include <rex/audio/flags.h>
+ #include <rex/audio/xma/context.h>
+ #include <rex/audio/xma/decoder.h>
+ #include <rex/audio/xma/helpers.h>
+@@ -49,6 +51,14 @@ using stream::BitStream;
+ const uint32_t XmaContext::kBitsPerPacketHeader;
+ const uint32_t XmaContext::kOutputMaxSizeBytes;
+ 
++namespace {
++std::atomic<uint64_t> g_stream_packet_advances{0};
++}  // namespace
++
++uint64_t XmaContext::stream_packet_advances() {
++  return g_stream_packet_advances.load(std::memory_order_relaxed);
++}
++
+ XmaContext::XmaContext()
+     : work_completion_event_(rex::thread::Event::CreateAutoResetEvent(false)) {}
+ 
+@@ -1124,16 +1134,37 @@ void XmaContext::DecodeOldFrame(XMA_CONTEXT_DATA* data) {
+     uint8_t* packet = nullptr;
+     bool frame_last_split = false;
+ 
+-    BitStream stream(current_input_buffer, current_input_size * 8);
+-    stream.SetOffset(data->input_buffer_read_offset);
+-
+     if (data->input_buffer_read_offset > current_input_size * 8) {
+-      REXAPU_ERROR("XmaContext {} old: input offset {} exceeds buffer size {}", id(),
+-                   uint32_t(data->input_buffer_read_offset), current_input_size * 8);
++      // A stream's next frame can start right after the next packet's header,
++      // when the packet's frame count did not say it was the last one: that
++      // packet is in the other buffer, and it may begin with the end of a
++      // split frame, so read from its first frame like the end of a packet does.
++      if (is_streaming) {
++        const uint32_t past_end_offset = data->input_buffer_read_offset;
++        SwapInputBuffer(data);
++        data->input_buffer_read_offset = GetPacketFirstFrameOffsetOld(data);
++        const uint64_t advances =
++            g_stream_packet_advances.fetch_add(1, std::memory_order_relaxed) + 1;
++        if (REXCVAR_GET(audio_stats)) {
++          REXAPU_INFO(
++              "XmaContext {} old: one-packet stream advanced from offset {} to offset {} of "
++              "buffer {} (valid={}, total={})",
++              id(), past_end_offset, uint32_t(data->input_buffer_read_offset),
++              uint32_t(data->current_buffer), data->IsCurrentInputBufferValid(), advances);
++        }
++        return;
++      }
++      REXAPU_ERROR("XmaContext {} old: input offset {} exceeds buffer size {} (packets {}/{})",
++                   id(), uint32_t(data->input_buffer_read_offset), current_input_size * 8,
++                   uint32_t(data->input_buffer_0_packet_count),
++                   uint32_t(data->input_buffer_1_packet_count));
+       SwapInputBuffer(data);
+       return;
+     }
+ 
++    BitStream stream(current_input_buffer, current_input_size * 8);
++    stream.SetOffset(data->input_buffer_read_offset);
++
+     if (old_packets_skip_ > 0) {
+       packet_idx =
+           GetFramePacketNumberOld(current_input_buffer, current_input_size,
+diff --git a/src/graphics/command_processor.cpp b/src/graphics/command_processor.cpp
+index 7de6c26..bfccca8 100644
+--- a/src/graphics/command_processor.cpp
++++ b/src/graphics/command_processor.cpp
+@@ -418,7 +418,11 @@ void CommandProcessor::WriteRegister(uint32_t index, uint32_t value) {
+ 
+   // Volatile for the WAIT_REG_MEM loop.
+   const_cast<volatile uint32_t&>(regs.values[index]) = value;
+-  if (!regs.GetRegisterInfo(index)) {
++  // GetRegisterInfo is a switch over every known register, and titles write
++  // tens of thousands of registers per frame: only look it up when the debug
++  // message would actually be logged.
++  if (spdlog::logger* gpu_log = ::rex::GetLoggerRaw(::rex::log::gpu());
++      gpu_log && gpu_log->should_log(spdlog::level::debug) && !regs.GetRegisterInfo(index)) {
+     REXGPU_DEBUG("GPU: Write to unknown register ({:04X} = {:08X})", index, value);
+   }
+ 
+@@ -767,10 +771,14 @@ bool CommandProcessor::ExecutePacketType0(memory::RingBuffer* reader, uint32_t p
+ 
+   uint32_t base_index = (packet & 0x7FFF);
+   uint32_t write_one_reg = (packet >> 15) & 0x1;
++  if (!write_one_reg) {
++    // Consecutive registers: the range write lets the backend store whole
++    // runs of shader constants at once instead of one virtual call each.
++    WriteRegisterRangeFromRing(reader, base_index, count);
++    return true;
++  }
+   for (uint32_t m = 0; m < count; m++) {
+-    uint32_t reg_data = reader->ReadAndSwap<uint32_t>();
+-    uint32_t target_index = write_one_reg ? base_index : base_index + m;
+-    WriteRegister(target_index, reg_data);
++    WriteRegister(base_index, reader->ReadAndSwap<uint32_t>());
+   }
+ 
+   return true;
+diff --git a/src/graphics/d3d12/command_processor.cpp b/src/graphics/d3d12/command_processor.cpp
+index dcbcb20..aa746fe 100644
+--- a/src/graphics/d3d12/command_processor.cpp
++++ b/src/graphics/d3d12/command_processor.cpp
+@@ -33,6 +33,7 @@
+ #include <rex/chrono/clock.h>
+ #include <rex/logging.h>
+ #include <rex/memory/utils.h>
++#include <rex/system/gpu_plugin.h>
+ #include <rex/system/kernel_state.h>
+ #include <rex/ui/d3d12/d3d12_presenter.h>
+ #include <rex/ui/d3d12/d3d12_util.h>
+@@ -3308,7 +3309,7 @@ bool D3D12CommandProcessor::IssueCopy() {
+   // of gameplay/scaling state.
+   const bool force_readback_window =
+       REXCVAR_GET(native_render_force_resolve_readback_max_length) > 0 ||
+-      REXCVAR_GET(readback_resolve_force_length) > 0;
++      REXCVAR_GET(readback_resolve_force_length) > 0 || system::CaptureResolveLength() > 0;
+   if (readback_mode == ReadbackResolveMode::kDisabled && !force_readback_window &&
+       (!texture_cache_->IsDrawResolutionScaled() || gameplay_state_active)) {
+     uint32_t written_address, written_length;
+@@ -3406,10 +3407,12 @@ bool D3D12CommandProcessor::IssueCopy_ReadbackResolvePath() {
+                                           : " (above window cap - GPU only)");
+       }
+     }
+-    // Always-on exact-length readback (Skate 1 photo target), quiet.
++    // A temporary capture request leaves permanent user settings intact.
+     const int32_t force_length = REXCVAR_GET(readback_resolve_force_length);
++    const int32_t capture_length = system::CaptureResolveLength();
+     const bool force_length_cpu_copy =
+-        force_length > 0 && written_length == uint32_t(force_length);
++        (force_length > 0 && written_length == uint32_t(force_length)) ||
++        (capture_length > 0 && written_length == uint32_t(capture_length));
+     if (!force_scaled_resolve_cpu_copy && !force_window_cpu_copy && !force_length_cpu_copy) {
+       return true;
+     }
+diff --git a/src/graphics/pipeline/texture/cache.cpp b/src/graphics/pipeline/texture/cache.cpp
+index 51c06a6..7c20403 100644
+--- a/src/graphics/pipeline/texture/cache.cpp
++++ b/src/graphics/pipeline/texture/cache.cpp
+@@ -333,6 +333,7 @@ void TextureCache::CompletedSubmissionUpdated(uint64_t completed_submission_inde
+     }
+   }
+   if (destroyed_any) {
++    ClearRecentTextures();
+     COUNT_profile_set("gpu/texture_cache/textures", textures_.size());
+   }
+ }
+@@ -870,6 +871,12 @@ bool TextureCache::DebugFindTeamProfileBackgroundBinding(uint32_t used_texture_m
+ void TextureCache::DebugLogTeamProfileBackgroundTextureCandidate(const char* action,
+                                                                  uint32_t fetch_index,
+                                                                  const Texture& texture) {
++  // Called for every texture bind and lookup: bail out on the (default) zero
++  // budgets before examining the key.
++  if (REXCVAR_GET(vulkan_debug_log_team_profile_background_bindings_remaining) <= 0 &&
++      REXCVAR_GET(vulkan_debug_log_team_profile_background_candidates_remaining) <= 0) {
++    return;
++  }
+   const TextureKey& key = texture.key();
+   if (!DebugIsTeamProfileBackgroundCandidateKey(key)) {
+     return;
+@@ -1289,11 +1296,51 @@ void TextureCache::WatchCallback(const std::unique_lock<std::recursive_mutex>& g
+ 
+ void TextureCache::DestroyAllTextures(bool from_destructor) {
+   ResetTextureBindings(from_destructor);
++  ClearRecentTextures();
+   textures_.clear();
+   COUNT_profile_set("gpu/texture_cache/textures", 0);
+ }
+ 
++uint32_t TextureCache::RecentTextureIndex(const TextureKey& key) {
++  static_assert(sizeof(TextureKey) % sizeof(uint32_t) == 0);
++  uint32_t words[sizeof(TextureKey) / sizeof(uint32_t)];
++  std::memcpy(words, &key, sizeof(key));
++  uint32_t hash = 0;
++  for (uint32_t word : words) {
++    hash = (hash ^ word) * UINT32_C(0x9E3779B1);
++  }
++  return hash >> (32 - kRecentTextureCountLog2);
++}
++
++void TextureCache::ClearRecentTextures() {
++  if (!recent_textures_) {
++    return;
++  }
++  for (size_t i = 0; i < (size_t(1) << kRecentTextureCountLog2); ++i) {
++    recent_textures_[i] = RecentTexture();
++  }
++}
++
+ TextureCache::Texture* TextureCache::FindOrCreateTexture(TextureKey key) {
++  RecentTexture* recent = nullptr;
++  const TextureKey requested_key = key;
++  if (!IsDrawResolutionScaled()) {
++    if (!recent_textures_) {
++      recent_textures_ = std::make_unique<RecentTexture[]>(size_t(1) << kRecentTextureCountLog2);
++    }
++    recent = &recent_textures_[RecentTextureIndex(key)];
++    if (recent->texture && recent->key == key) {
++      return recent->texture;
++    }
++  }
++  auto remember = [recent, &requested_key](Texture* texture) {
++    if (recent) {
++      recent->key = requested_key;
++      recent->texture = texture;
++    }
++    return texture;
++  };
++
+   // Check if the texture is a scaled resolve texture.
+   if (IsDrawResolutionScaled() && key.tiled && IsScaledResolveSupportedForFormat(key)) {
+     texture_util::TextureGuestLayout scaled_resolve_guest_layout = key.GetGuestLayout();
+@@ -1395,7 +1442,7 @@ TextureCache::Texture* TextureCache::FindOrCreateTexture(TextureKey key) {
+   if (found_texture_it != textures_.end()) {
+     DebugLogTeamProfileBackgroundTextureCandidate("reuse", UINT32_MAX,
+                                                   *found_texture_it->second);
+-    return found_texture_it->second.get();
++    return remember(found_texture_it->second.get());
+   }
+ 
+   // Create the texture and add it to the map.
+@@ -1412,7 +1459,7 @@ TextureCache::Texture* TextureCache::FindOrCreateTexture(TextureKey key) {
+   COUNT_profile_set("gpu/texture_cache/textures", textures_.size());
+   texture->LogAction("Created");
+   DebugLogTeamProfileBackgroundTextureCandidate("create", UINT32_MAX, *texture);
+-  return texture;
++  return remember(texture);
+ }
+ 
+ bool TextureCache::LoadTextureData(Texture& texture) {
+diff --git a/src/graphics/vulkan/command_processor.cpp b/src/graphics/vulkan/command_processor.cpp
+index a276900..bc7a7ae 100644
+--- a/src/graphics/vulkan/command_processor.cpp
++++ b/src/graphics/vulkan/command_processor.cpp
+@@ -53,6 +53,7 @@
+ #include <rex/graphics/xenos.h>
+ #include <rex/hash.h>
+ #include <rex/kernel/xboxkrnl/video.h>
++#include <rex/system/gpu_plugin.h>
+ #include <rex/system/kernel_state.h>
+ #include <rex/types.h>
+ #include <rex/memory/utils.h>
+@@ -5222,7 +5223,7 @@ bool VulkanCommandProcessor::IssueCopy() {
+   // of gameplay/scaling state.
+   const bool force_readback_window =
+       REXCVAR_GET(native_render_force_resolve_readback_max_length) > 0 ||
+-      REXCVAR_GET(readback_resolve_force_length) > 0;
++      REXCVAR_GET(readback_resolve_force_length) > 0 || system::CaptureResolveLength() > 0;
+   if (readback_mode == ReadbackResolveMode::kDisabled && !force_readback_window &&
+       (!texture_cache_->IsDrawResolutionScaled() || gameplay_state_active)) {
+     uint32_t written_address = 0;
+@@ -5566,7 +5567,6 @@ bool VulkanCommandProcessor::IssueCopy_ReadbackResolvePath() {
+   ReadbackResolveMode readback_mode =
+       ResolveAutoReadbackMode(GetReadbackResolveMode(REXCVAR_GET(vulkan_readback_resolve)),
+                               kernel_state_);
+-  bool force_scaled_resolve_sync_only = false;
+   bool force_scaled_resolve_cpu_copy = false;
+   bool force_window_cpu_copy = false;
+   if (readback_mode == ReadbackResolveMode::kDisabled) {
+@@ -5606,16 +5606,17 @@ bool VulkanCommandProcessor::IssueCopy_ReadbackResolvePath() {
+         REXCVAR_GET(native_render_force_resolve_readback_max_length);
+     force_window_cpu_copy = force_readback_max_length > 0 &&
+                             written_length <= uint32_t(force_readback_max_length);
+-    // Always-on exact-length readback (Skate 1 photo target), quiet.
++    // A temporary capture request leaves permanent user settings intact.
+     const int32_t force_length = REXCVAR_GET(readback_resolve_force_length);
++    const int32_t capture_length = system::CaptureResolveLength();
+     const bool force_length_cpu_copy =
+-        force_length > 0 && written_length == uint32_t(force_length);
++        (force_length > 0 && written_length == uint32_t(force_length)) ||
++        (capture_length > 0 && written_length == uint32_t(capture_length));
+     if (!force_scaled_resolve_cpu_copy && !force_window_cpu_copy && !force_length_cpu_copy) {
+       log_readback_decision("disabled-after-resolve", readback_mode);
+       return true;
+     }
+     readback_mode = ReadbackResolveMode::kFull;
+-    force_scaled_resolve_sync_only = true;
+     if (force_scaled_resolve_cpu_copy || force_window_cpu_copy) {
+       log_readback_decision(
+           force_scaled_resolve_cpu_copy ? "targeted-scaled-resolve-full" : "forced-window-full",
+@@ -5932,10 +5933,9 @@ bool VulkanCommandProcessor::IssueCopy_ReadbackResolvePath() {
+     }
+   }
+ 
+-  bool should_copy =
+-      (!force_scaled_resolve_sync_only || force_scaled_resolve_cpu_copy ||
+-       force_window_cpu_copy) &&
+-      ((readback_mode == ReadbackResolveMode::kSome) ? is_cache_miss : true);
++  // The disabled-mode filter above already returned for every non-match.
++  // Exact-length photo resolves also need the CPU copy after synchronization.
++  const bool should_copy = readback_mode != ReadbackResolveMode::kSome || is_cache_miss;
+   log_readback_decision(should_copy ? "copy-guest-memory" : "cache-hit-skip", readback_mode,
+                         is_cache_miss, should_copy, uint32_t(resolve_key));
+   if (should_copy && readback.buffers[read_index] != VK_NULL_HANDLE &&
+diff --git a/src/input/input_system.cpp b/src/input/input_system.cpp
+index bd10093..3e3046f 100644
+--- a/src/input/input_system.cpp
++++ b/src/input/input_system.cpp
+@@ -31,6 +31,7 @@
+ #include <rex/platform.h>
+ #include <rex/ui/ui_event.h>
+ #include <rex/ui/window_listener.h>
++#include <rex/system/kernel_state.h>
+ 
+ namespace {
+ 
+@@ -58,10 +59,22 @@ REXCVAR_DEFINE_BOOL(hid_rumble_enabled, true, "Input", "Enable controller vibrat
+ REXCVAR_DEFINE_UINT32(hid_rumble_min_motor_speed, 0x1000, "Input",
+                       "Minimum XInput motor speed forwarded to host controllers")
+     .range(0, 0xFFFF);
++
++
++
++REXCVAR_DEFINE_DOUBLE(left_stick_deadzone_percentage, 0.0, "Input",
++                      "Deadzone applied to the left stick, as a fraction of its range")
++    .range(0.0, 1.0);
++REXCVAR_DEFINE_DOUBLE(right_stick_deadzone_percentage, 0.0, "Input",
++                      "Deadzone applied to the right stick, as a fraction of its range")
++    .range(0.0, 1.0);
+ namespace rex::input {
+ 
+ namespace {
+ 
++// XN_SYS_INPUTDEVICESCHANGED
++constexpr uint32_t kXNotificationSystemInputDevicesChanged = 0x00000012;
++
+ uint16_t ChordButtonFromToken(std::string_view token) {
+   if (token == "a") return X_INPUT_GAMEPAD_A;
+   if (token == "b") return X_INPUT_GAMEPAD_B;
+@@ -264,27 +277,34 @@ const DeviceInfo* InputSystem::DeviceInfoFor(DeviceId id) const {
+   return nullptr;
+ }
+ 
+-X_RESULT InputSystem::GetCapabilities(uint32_t user_index, uint32_t flags,
+-                                      X_INPUT_CAPABILITIES* out_caps) {
+-  SCOPE_profile_cpu_f("hid");
+-  if (!out_caps || !assignment_) {
+-    return X_ERROR_DEVICE_NOT_CONNECTED;
++DeviceId InputSystem::ChooseDeviceForUser(uint32_t user_index) const {
++  if (!assignment_) {
++    return DeviceId::kInvalid;
+   }
+-
+-  RefreshDevices();
+   std::vector<DeviceId> ids;
+   assignment_->DevicesForUser(user_index, ids);
+   if (ids.empty()) {
+-    return X_ERROR_DEVICE_NOT_CONNECTED;
++    return DeviceId::kInvalid;
+   }
+-
+   // Prefer the pad in hand, so button glyphs follow it rather than whichever
+   // device enumerated first.
+   DeviceId chosen = active_devices_.Active(user_index);
+   if (std::find(ids.begin(), ids.end(), chosen) == ids.end()) {
+     chosen = ids.front();
+   }
++  return chosen;
++}
+ 
++X_RESULT InputSystem::GetCapabilities(uint32_t user_index, uint32_t flags,
++                                      X_INPUT_CAPABILITIES* out_caps) {
++  SCOPE_profile_cpu_f("hid");
++  std::lock_guard guard(poll_mutex_);
++  if (!out_caps || !assignment_) {
++    return X_ERROR_DEVICE_NOT_CONNECTED;
++  }
++
++  RefreshDevices();
++  DeviceId chosen = ChooseDeviceForUser(user_index);
+   auto* driver = DriverForDevice(chosen);
+   if (!driver) {
+     return X_ERROR_DEVICE_NOT_CONNECTED;
+@@ -292,7 +312,49 @@ X_RESULT InputSystem::GetCapabilities(uint32_t user_index, uint32_t flags,
+   return driver->GetDeviceCapabilities(chosen, flags, out_caps);
+ }
+ 
++void InputSystem::UpdateConnectedUser(uint32_t user_index, bool connected) {
++  if (user_index >= kMaxGuestUsers || connected_users_.test(user_index) == connected) {
++    return;
++  }
++  connected_users_.set(user_index, connected);
++  if (connected) {
++    REXLOG_INFO("New controller connected to slot {}.", user_index);
++  } else {
++    REXLOG_INFO("Controller disconnected from slot {}.", user_index);
++  }
++
++  // Titles poll capabilities off this rather than every frame, so without it
++  // a pad plugged in mid-game is never noticed.
++  if (auto* kernel_state = REX_KERNEL_STATE()) {
++    kernel_state->BroadcastNotification(kXNotificationSystemInputDevicesChanged, 0);
++  }
++
++  if (!connected) consumed_buttons_[user_index] = 0;
++}
++
+ X_RESULT InputSystem::GetState(uint32_t user_index, X_INPUT_STATE* out_state) {
++  SCOPE_profile_cpu_f("hid");
++  std::lock_guard guard(poll_mutex_);
++
++  X_RESULT result = ReadState(user_index, out_state);
++  // A dialog owns the controller. Never invent pad connections for empty slots.
++  if (ui_input_blockers_.load() > 0) {
++    if (out_state) *out_state = {};
++    return result;
++  }
++
++  if (result == X_ERROR_SUCCESS && out_state && user_index < kMaxGuestUsers &&
++      consumed_buttons_[user_index] != 0) {
++    const uint16_t buttons = out_state->gamepad.buttons;
++    // Each button leaves the mask once the player lets go of it.
++    consumed_buttons_[user_index] &= buttons;
++    out_state->gamepad.buttons = static_cast<uint16_t>(buttons & ~consumed_buttons_[user_index]);
++  }
++
++  return result;
++}
++
++X_RESULT InputSystem::ReadState(uint32_t user_index, X_INPUT_STATE* out_state) {
+   SCOPE_profile_cpu_f("hid");
+   if (!assignment_) {
+     return X_ERROR_DEVICE_NOT_CONNECTED;
+@@ -323,17 +385,26 @@ X_RESULT InputSystem::GetState(uint32_t user_index, X_INPUT_STATE* out_state) {
+   }
+ 
+   if (!any) {
++    UpdateConnectedUser(user_index, false);
+     return X_ERROR_DEVICE_NOT_CONNECTED;
+   }
++  UpdateConnectedUser(user_index, true);
++  AdjustDeadzoneLevels(&merged.gamepad);
++  if (static_cast<uint16_t>(merged.gamepad.buttons) != 0 && user_index < kMaxGuestUsers) {
++    last_used_user_ = user_index;
++  }
+ 
++  if (ui_input_blockers_.load() > 0) {
++    if (out_state) *out_state = merged;
++    return X_ERROR_SUCCESS;
++  }
+   const uint16_t menu_chord_buttons = ChordMaskFromSpec(REXCVAR_GET(menu_chord));
+   const bool menu_chord_down =
+       menu_chord_buttons != 0 &&
+       (static_cast<uint16_t>(merged.gamepad.buttons) & menu_chord_buttons) == menu_chord_buttons;
+-  if (menu_chord_down && !menu_chord_down_ && menu_chord_callback_) {
+-    menu_chord_callback_();
+-  }
++  const bool pressed = menu_chord_down && !menu_chord_down_;
+   menu_chord_down_ = menu_chord_down;
++  if (pressed && menu_chord_callback_) menu_chord_callback_();
+ 
+   if (active_callback_ && !active_callback_()) {
+     std::memset(&merged.gamepad, 0, sizeof(merged.gamepad));
+@@ -381,8 +452,63 @@ bool InputSystem::GetUiGamepadState(X_INPUT_GAMEPAD* out_gamepad) {
+   return any;
+ }
+ 
++void InputSystem::AddUIInputBlocker() {
++  ui_input_blockers_.fetch_add(1);
++}
++
++void InputSystem::RemoveUIInputBlocker() {
++  std::lock_guard guard(poll_mutex_);
++  if (ui_input_blockers_.load() > 1) {
++    ui_input_blockers_.fetch_sub(1);
++    return;
++  }
++  if (ui_input_blockers_.load() == 0) return;
++  // Whatever is held right now stays masked until released, so the press that
++  // dismissed the dialog is not also read as a press in the game.
++  X_INPUT_STATE state = {};
++  for (uint32_t user_index = 0; user_index < kMaxGuestUsers; user_index++) {
++    if (ReadState(user_index, &state) == X_ERROR_SUCCESS) {
++      consumed_buttons_[user_index] |= static_cast<uint16_t>(state.gamepad.buttons);
++    }
++  }
++
++  ui_input_blockers_.fetch_sub(1);
++}
++
++bool InputSystem::GetVibrationEnabled() const {
++  return REXCVAR_GET(hid_rumble_enabled);
++}
++
++void InputSystem::ToggleVibration() {
++  std::lock_guard guard(poll_mutex_);
++  REXCVAR_SET(hid_rumble_enabled, !REXCVAR_GET(hid_rumble_enabled));
++  // The guest's next SetState may never come while a motor is running.
++  X_INPUT_VIBRATION silence = {};
++  for (uint32_t user_index = 0; user_index < kMaxGuestUsers; user_index++) {
++    SetState(user_index, &silence);
++  }
++}
++
++void InputSystem::AdjustDeadzoneLevels(X_INPUT_GAMEPAD* gamepad) const {
++  // XInput axes are signed 16-bit values. Use a circular cutoff in every
++  // quadrant, independent of the device selected for capability queries.
++  auto apply = [](double fraction, auto& x, auto& y) {
++    if (fraction <= 0.0) return;
++    const double radius = fraction * 32768.0;
++    const double dx = static_cast<int16_t>(x);
++    const double dy = static_cast<int16_t>(y);
++    if (fraction >= 1.0 || dx * dx + dy * dy < radius * radius) {
++      x = 0;
++      y = 0;
++    }
++  };
++  apply(REXCVAR_GET(left_stick_deadzone_percentage), gamepad->thumb_lx, gamepad->thumb_ly);
++  apply(REXCVAR_GET(right_stick_deadzone_percentage), gamepad->thumb_rx, gamepad->thumb_ry);
++}
++
+ X_RESULT InputSystem::SetState(uint32_t user_index, X_INPUT_VIBRATION* vibration) {
+   SCOPE_profile_cpu_f("hid");
++  std::lock_guard guard(poll_mutex_);
+   if (!vibration) {
+     return X_ERROR_BAD_ARGUMENTS;
+   }
+@@ -440,6 +566,8 @@ X_RESULT InputSystem::SetState(uint32_t user_index, X_INPUT_VIBRATION* vibration
+ X_RESULT InputSystem::GetKeystroke(uint32_t user_index, uint32_t flags,
+                                    X_INPUT_KEYSTROKE* out_keystroke) {
+   SCOPE_profile_cpu_f("hid");
++  std::lock_guard guard(poll_mutex_);
++  if (ui_input_blockers_.load() > 0) return X_ERROR_EMPTY;
+   if (!assignment_) {
+     return X_ERROR_DEVICE_NOT_CONNECTED;
+   }
+diff --git a/src/kernel/xam/xam_ui.cpp b/src/kernel/xam/xam_ui.cpp
+index b06eec6..87c4940 100644
+--- a/src/kernel/xam/xam_ui.cpp
++++ b/src/kernel/xam/xam_ui.cpp
+@@ -21,6 +21,7 @@ REXCVAR_DEFINE_BOOL(headless, false, "Kernel",
+                     "Don't display any UI, using defaults for prompts as needed");
+ #include <rex/kernel/xam/private.h>
+ #include <rex/hook.h>
++#include <rex/input/input_system.h>
+ #include <rex/types.h>
+ #include <rex/system/xtypes.h>
+ #include <rex/thread.h>
+@@ -54,6 +55,35 @@ using namespace rex::system;
+ 
+ extern std::atomic<int> xam_dialogs_shown_;
+ 
++namespace {
++
++// Holds guest input for as long as a dialog is on screen, so the title does
++// not act on the presses driving it - including the one that dismisses it.
++class ScopedGuestInputBlock {
++ public:
++  ScopedGuestInputBlock() {
++    auto* runtime = REX_KERNEL_STATE()->emulator();
++    input_system_ =
++        runtime ? static_cast<rex::input::InputSystem*>(runtime->input_system()) : nullptr;
++    if (input_system_) {
++      input_system_->AddUIInputBlocker();
++    }
++  }
++  ~ScopedGuestInputBlock() {
++    if (input_system_) {
++      input_system_->RemoveUIInputBlocker();
++    }
++  }
++
++  ScopedGuestInputBlock(const ScopedGuestInputBlock&) = delete;
++  ScopedGuestInputBlock& operator=(const ScopedGuestInputBlock&) = delete;
++
++ private:
++  rex::input::InputSystem* input_system_ = nullptr;
++};
++
++}  // namespace
++
+ class XamDialog : public rex::ui::ImGuiDialog {
+  public:
+   void set_close_callback(std::function<void()> close_callback) {
+@@ -81,6 +111,7 @@ X_RESULT xeXamDispatchDialog(T* dialog, std::function<X_RESULT(T*)> close_callba
+     REX_KERNEL_STATE()->BroadcastNotification(0x9, true);
+   };
+   auto run = [dialog, close_callback]() -> X_RESULT {
++    ScopedGuestInputBlock input_block;
+     X_RESULT result;
+     dialog->set_close_callback(
+         [&dialog, &result, &close_callback]() { result = close_callback(dialog); });
+@@ -122,6 +153,7 @@ X_RESULT xeXamDispatchDialogEx(T* dialog,
+     REX_KERNEL_STATE()->BroadcastNotification(0x9, true);
+   };
+   auto run = [dialog, close_callback](uint32_t& extended_error, uint32_t& length) -> X_RESULT {
++    ScopedGuestInputBlock input_block;
+     rex::ui::WindowedAppContext* app_context = REX_KERNEL_STATE()->emulator()->app_context();
+     X_RESULT result;
+     dialog->set_close_callback([&dialog, &result, &extended_error, &length, &close_callback]() {
+diff --git a/src/system/gpu_plugin_loader.cpp b/src/system/gpu_plugin_loader.cpp
+index 754fa13..81b0605 100644
+--- a/src/system/gpu_plugin_loader.cpp
++++ b/src/system/gpu_plugin_loader.cpp
+@@ -11,6 +11,7 @@
+ 
+ #include <rex/system/gpu_plugin.h>
+ 
++#include <atomic>
+ #include <filesystem>
+ #include <string>
+ #include <vector>
+@@ -24,6 +25,16 @@
+ 
+ namespace rex::system {
+ 
++static std::atomic<int32_t> capture_resolve_length{0};
++
++void SetCaptureResolveLength(int32_t bytes) {
++  capture_resolve_length.store(bytes, std::memory_order_relaxed);
++}
++
++int32_t CaptureResolveLength() {
++  return capture_resolve_length.load(std::memory_order_relaxed);
++}
++
+ namespace {
+ 
+ // Plugin binaries follow the SDK's per-config postfix convention; this TU is
+diff --git a/tests/unit/CMakeLists.txt b/tests/unit/CMakeLists.txt
+index 7bd264b..0e9562a 100644
+--- a/tests/unit/CMakeLists.txt
++++ b/tests/unit/CMakeLists.txt
+@@ -2,6 +2,9 @@
+ 
+ add_executable(unit_tests
+     test_memory.cpp
++    audio/audio_system_test.cpp
++    audio/credit_smoother_test.cpp
++    audio/xma_context_test.cpp
+     memory/heap_allocation_test.cpp
+     kernel/object_table_test.cpp
+     core/cvar_test.cpp
+@@ -16,6 +19,7 @@ add_executable(unit_tests
+     system/achievement_manager_test.cpp
+     system/function_dispatcher_test.cpp
+     input/input_assignment_test.cpp
++    input/input_system_test.cpp
+     codegen/codegen_writer_test.cpp
+     codegen/output_partition_test.cpp
+     codegen/output_stamp_test.cpp
+@@ -30,9 +34,11 @@ target_include_directories(unit_tests PRIVATE
+     ${PROJECT_SOURCE_DIR}/include
+     ${PROJECT_SOURCE_DIR}/src
+     ${CMAKE_CURRENT_SOURCE_DIR}
++    $<TARGET_PROPERTY:SDL3::SDL3,INTERFACE_INCLUDE_DIRECTORIES>
+ )
+ 
+ target_link_libraries(unit_tests PRIVATE
++    xxhash
+     rexcodegen
+     rexruntime
+     Catch2::Catch2WithMain
+diff --git a/tests/unit/audio/audio_system_test.cpp b/tests/unit/audio/audio_system_test.cpp
+new file mode 100644
+index 0000000..35d858e
+--- /dev/null
++++ b/tests/unit/audio/audio_system_test.cpp
+@@ -0,0 +1,94 @@
++/**
++ * @file        tests/unit/audio/audio_system_test.cpp
++ * @brief       Pausing and stopping the audio worker
++ *
++ * @copyright   Copyright (c) 2026 Tom Clay
++ * @license     BSD 3-Clause License
++ */
++
++#include <catch2/catch_test_macros.hpp>
++
++#include <chrono>
++#include <future>
++#include <memory>
++#include <thread>
++
++#include <rex/audio/nop/nop_audio_system.h>
++#include <rex/audio/xma/decoder.h>
++#include <rex/system/export_resolver.h>
++#include <rex/system/function_dispatcher.h>
++#include <rex/thread.h>
++
++#include "test_memory.h"
++
++namespace {
++
++using namespace std::chrono_literals;
++
++// Runs the worker loop on a plain thread, with a first client that always has
++// credits: the handle WaitAny reports before the shutdown event, every time.
++class BusyAudioSystem : public rex::audio::nop::NopAudioSystem {
++ public:
++  explicit BusyAudioSystem(rex::runtime::FunctionDispatcher* dispatcher)
++      : NopAudioSystem(dispatcher), busy_(rex::thread::Event::CreateManualResetEvent(true)) {
++    xma_decoder_.reset();
++    wait_handles_[0] = busy_.get();
++    worker_running_ = true;
++    worker_done_ = std::async(std::launch::async, [this] { WorkerThreadMain(); });
++  }
++
++  ~BusyAudioSystem() override {
++    StopBeingBusy();
++    Shutdown();
++    worker_done_.wait();
++  }
++
++  void StopBeingBusy() { busy_->Reset(); }
++  bool WorkerExited(std::chrono::milliseconds timeout) {
++    return worker_done_.wait_for(timeout) == std::future_status::ready;
++  }
++
++ private:
++  std::unique_ptr<rex::thread::Event> busy_;
++  std::future<void> worker_done_;
++};
++
++bool PauseReturns(BusyAudioSystem& system) {
++  auto paused = std::async(std::launch::async, [&] { system.Pause(); });
++  const bool returned = paused.wait_for(5s) == std::future_status::ready;
++  if (!returned) {
++    system.StopBeingBusy();  // Lets the worker see the event, so the test can end.
++  }
++  paused.wait();
++  return returned;
++}
++
++}  // namespace
++
++TEST_CASE("AudioSystem: Pause returns while a client always has credits", "[audio][worker]") {
++  rex::runtime::ExportResolver resolver;
++  rex::runtime::FunctionDispatcher dispatcher(&rex::testing::GetTestMemory(), &resolver);
++  BusyAudioSystem system(&dispatcher);
++
++  for (int i = 0; i < 20; ++i) {
++    REQUIRE(PauseReturns(system));
++    CHECK(system.is_paused());
++    system.Resume();
++    CHECK_FALSE(system.is_paused());
++  }
++  CHECK_FALSE(system.WorkerExited(0ms));
++}
++
++TEST_CASE("AudioSystem: Shutdown stops a paused worker", "[audio][worker]") {
++  rex::runtime::ExportResolver resolver;
++  rex::runtime::FunctionDispatcher dispatcher(&rex::testing::GetTestMemory(), &resolver);
++  BusyAudioSystem system(&dispatcher);
++
++  REQUIRE(PauseReturns(system));
++  system.Shutdown();
++  const bool exited = system.WorkerExited(5s);
++  if (!exited) {
++    system.Resume();
++  }
++  CHECK(exited);
++}
+\ No newline at end of file
+diff --git a/tests/unit/audio/credit_smoother_test.cpp b/tests/unit/audio/credit_smoother_test.cpp
+new file mode 100644
+index 0000000..b50cac5
+--- /dev/null
++++ b/tests/unit/audio/credit_smoother_test.cpp
+@@ -0,0 +1,157 @@
++/**
++ * @file        tests/unit/audio/credit_smoother_test.cpp
++ * @brief       Paced release of audio credits, alone and in the SDL driver
++ *
++ * @copyright   Copyright (c) 2026 Tom Clay
++ * @license     BSD 3-Clause License
++ */
++
++#include <catch2/catch_test_macros.hpp>
++#include <catch2/generators/catch_generators.hpp>
++
++#include <chrono>
++#include <condition_variable>
++#include <cstring>
++#include <mutex>
++#include <numeric>
++#include <vector>
++
++#include <rex/audio/credit_smoother.h>
++#include <rex/audio/sdl/sdl_audio_driver.h>
++#include <rex/cvar.h>
++#include <rex/thread.h>
++
++#include "test_memory.h"
++
++namespace {
++
++using namespace std::chrono_literals;
++using Clock = std::chrono::steady_clock;
++using rex::audio::CreditSmoother;
++
++// Records what a smoother releases.
++struct Releases {
++  bool Add(uint32_t count) {
++    std::lock_guard<std::mutex> lock(mutex);
++    counts.push_back(count);
++    cv.notify_all();
++    return true;
++  }
++  bool WaitForTotal(uint32_t total) {
++    std::unique_lock<std::mutex> lock(mutex);
++    return cv.wait_for(lock, 10s, [&] {
++      return std::accumulate(counts.begin(), counts.end(), 0u) >= total;
++    });
++  }
++  std::vector<uint32_t> Counts() {
++    std::lock_guard<std::mutex> lock(mutex);
++    return counts;
++  }
++
++  std::mutex mutex;
++  std::condition_variable cv;
++  std::vector<uint32_t> counts;
++};
++
++}  // namespace
++
++// Only lower bounds on time: a loaded machine can make any release late.
++TEST_CASE("CreditSmoother: spreads a burst over frame periods", "[audio][smoother]") {
++  constexpr auto kPeriod = 20ms;
++  Releases releases;
++  CreditSmoother smoother(kPeriod, [&](uint32_t n) { return releases.Add(n); });
++
++  const auto start = Clock::now();
++  smoother.Add(4);
++  REQUIRE(releases.WaitForTotal(4));
++
++  CHECK(releases.Counts() == std::vector<uint32_t>{1, 1, 1, 1});
++  // Four periods, less the one of lateness that may be made up.
++  CHECK(Clock::now() - start >= 2 * kPeriod);
++}
++
++TEST_CASE("CreditSmoother: drains a backlog two at a time", "[audio][smoother]") {
++  Releases releases;
++  CreditSmoother smoother(1ms, [&](uint32_t n) { return releases.Add(n); });
++
++  smoother.Add(8);
++  REQUIRE(releases.WaitForTotal(8));
++
++  CHECK(releases.Counts() == std::vector<uint32_t>{2, 2, 1, 1, 1, 1});
++}
++
++TEST_CASE("CreditSmoother: keeps credits that could not be released", "[audio][smoother]") {
++  Releases releases;
++  int refusals = 3;
++  CreditSmoother smoother(1ms, [&](uint32_t n) { return refusals-- <= 0 && releases.Add(n); });
++
++  smoother.Add(2);
++  REQUIRE(releases.WaitForTotal(2));
++
++  CHECK(releases.Counts() == std::vector<uint32_t>{1, 1});
++}
++
++TEST_CASE("CreditSmoother: stops at once with credits pending", "[audio][smoother]") {
++  Releases releases;
++  const auto start = Clock::now();
++  {
++    CreditSmoother smoother(1min, [&](uint32_t n) { return releases.Add(n); });
++    smoother.Add(3);
++    CHECK(smoother.pending() == 3);
++  }
++  CHECK(Clock::now() - start < 30s);
++  CHECK(releases.Counts().empty());
++}
++
++TEST_CASE("CreditSmoother: is off by default", "[audio][smoother]") {
++  CHECK(rex::cvar::GetFlagByName("audio_smooth_credits") == "false");
++  CHECK(rex::cvar::GetFlagByName("audio_force_stereo") == "false");
++}
++
++TEST_CASE("SDLAudioDriver: every played frame returns its credit", "[audio][sdl]") {
++  // Test builds include SDL's dummy driver. Select it before SDL initializes
++  // so this test also runs on machines without an audio endpoint.
++#ifdef _WIN32
++  _putenv_s("SDL_AUDIO_DRIVER", "dummy");
++#else
++  setenv("SDL_AUDIO_DRIVER", "dummy", 1);
++#endif
++  const bool enabled = GENERATE(false, true);
++  const char* value = enabled ? "true" : "false";
++  REQUIRE(rex::cvar::SetFlagByName("audio_smooth_credits", value));
++  REQUIRE(rex::cvar::SetFlagByName("audio_force_stereo", value));
++
++  constexpr int kFrames = 12;
++  constexpr uint32_t kFrameBytes = 6 * 256 * sizeof(float);
++  auto& memory = rex::testing::GetTestMemory();
++  const uint32_t frame_ptr = memory.SystemHeapAlloc(kFrameBytes);
++  REQUIRE(frame_ptr != 0);
++  std::memset(memory.TranslateVirtual(frame_ptr), 0, kFrameBytes);
++
++  auto semaphore = rex::thread::Semaphore::Create(0, 16);
++  int credits = 0;
++  bool initialized = false;
++  {
++    rex::audio::sdl::SDLAudioDriver driver(&memory, semaphore.get());
++    initialized = driver.Initialize();
++    if (initialized) {
++      for (int i = 0; i < kFrames; ++i) {
++        driver.SubmitFrame(frame_ptr);
++      }
++      while (credits < kFrames && rex::thread::Wait(semaphore.get(), false, 5000ms) ==
++                                      rex::thread::WaitResult::kSuccess) {
++        ++credits;
++      }
++      // Frames still queued, so credits may be pending when it shuts down.
++      for (int i = 0; i < kFrames; ++i) {
++        driver.SubmitFrame(frame_ptr);
++      }
++    }
++    driver.Shutdown();
++  }
++  memory.SystemHeapFree(frame_ptr);
++  REQUIRE(rex::cvar::SetFlagByName("audio_smooth_credits", "false"));
++  REQUIRE(rex::cvar::SetFlagByName("audio_force_stereo", "false"));
++  REQUIRE(initialized);
++  CHECK(credits == kFrames);
++}
+diff --git a/tests/unit/audio/xma_context_test.cpp b/tests/unit/audio/xma_context_test.cpp
+new file mode 100644
+index 0000000..90b49bc
+--- /dev/null
++++ b/tests/unit/audio/xma_context_test.cpp
+@@ -0,0 +1,141 @@
++/**
++ * @file        tests/unit/audio/xma_context_test.cpp
++ * @brief       Input buffer transitions of the old XMA decoder path
++ *
++ * @copyright   Copyright (c) 2026 Tom Clay
++ * @license     BSD 3-Clause License
++ */
++
++#include <catch2/catch_test_macros.hpp>
++#include <catch2/generators/catch_generators.hpp>
++
++#include <cstring>
++
++#include <rex/audio/xma/context.h>
++#include <rex/audio/xma/helpers.h>
++#include <rex/cvar.h>
++
++#include "test_memory.h"
++
++namespace {
++
++using rex::audio::XMA_CONTEXT_DATA;
++using rex::audio::XmaContext;
++
++constexpr uint32_t kPacketBits = XmaContext::kBitsPerPacket;
++constexpr uint32_t kHeaderBits = XmaContext::kBitsPerPacketHeader;
++
++// Two input buffers of up to two packets each, and an output buffer.
++struct XmaFixture {
++  static constexpr uint32_t kInputBytes = XmaContext::kBytesPerPacket * 2;
++
++  XmaFixture() : memory(rex::testing::GetTestMemory()) {
++    REQUIRE(rex::cvar::SetFlagByName("xma_use_old_decoder", "true"));
++    context_ptr = Alloc(sizeof(XMA_CONTEXT_DATA));
++    input_ptr[0] = Alloc(kInputBytes);
++    input_ptr[1] = Alloc(kInputBytes);
++    output_ptr = Alloc(XmaContext::kOutputMaxSizeBytes);
++    REQUIRE(context.Setup(0, &memory, context_ptr) == 0);
++    context.set_is_allocated(true);
++  }
++
++  ~XmaFixture() {
++    for (uint32_t ptr : {context_ptr, input_ptr[0], input_ptr[1], output_ptr}) {
++      memory.SystemHeapFree(ptr);
++    }
++  }
++
++  uint32_t Alloc(uint32_t size) {
++    const uint32_t ptr = memory.SystemHeapAlloc(size, 2048, rex::memory::kSystemHeapPhysical);
++    REQUIRE(ptr != 0);
++    std::memset(memory.TranslateVirtual(ptr), 0, size);
++    return ptr;
++  }
++
++  // Makes the buffer's first packet say its first frame starts `bits` after
++  // the packet header.
++  void SetFirstFrame(int buffer, uint32_t bits) {
++    auto* packet = memory.TranslateVirtual<uint8_t*>(input_ptr[buffer]);
++    packet[0] = uint8_t((bits >> 13) & 0x3);
++    packet[1] = uint8_t(bits >> 5);
++    packet[2] = uint8_t((bits & 0x1F) << 3);
++    REQUIRE(rex::audio::xma::GetPacketFrameOffset(packet) == kHeaderBits + bits);
++  }
++
++  XMA_CONTEXT_DATA MakeData(uint32_t packets, uint32_t current_buffer, uint32_t read_offset) {
++    XMA_CONTEXT_DATA data(memory.TranslateVirtual(context_ptr));
++    data.input_buffer_0_packet_count = packets;
++    data.input_buffer_1_packet_count = packets;
++    data.input_buffer_0_valid = 1;
++    data.input_buffer_1_valid = 1;
++    data.input_buffer_0_ptr = memory.GetPhysicalAddress(input_ptr[0]);
++    data.input_buffer_1_ptr = memory.GetPhysicalAddress(input_ptr[1]);
++    data.output_buffer_ptr = memory.GetPhysicalAddress(output_ptr);
++    data.output_buffer_block_count = 31;
++    data.output_buffer_valid = 1;
++    data.current_buffer = current_buffer;
++    data.input_buffer_read_offset = read_offset;
++    return data;
++  }
++
++  XMA_CONTEXT_DATA Kick(XMA_CONTEXT_DATA data) {
++    data.Store(memory.TranslateVirtual(context_ptr));
++    context.Enable();
++    REQUIRE(context.Work());
++    return XMA_CONTEXT_DATA(memory.TranslateVirtual(context_ptr));
++  }
++
++  rex::memory::Memory& memory;
++  uint32_t context_ptr = 0;
++  uint32_t input_ptr[2] = {};
++  uint32_t output_ptr = 0;
++  XmaContext context;
++};
++
++}  // namespace
++
++TEST_CASE("XMA: a one-packet stream read past its packet continues at the next one's first frame",
++          "[audio][xma]") {
++  XmaFixture fixture;
++  const uint32_t current = GENERATE(0u, 1u);
++  const uint32_t next = current ^ 1;
++  // The next packet begins with the end of a split frame.
++  fixture.SetFirstFrame(int(next), 100);
++  const uint64_t advances = XmaContext::stream_packet_advances();
++
++  // 16416: the offset the game logs reported.
++  const auto data = fixture.Kick(fixture.MakeData(1, current, kPacketBits + kHeaderBits));
++
++  CHECK(data.current_buffer == next);
++  CHECK_FALSE(data.IsInputBufferValid(uint8_t(current)));
++  CHECK(data.IsInputBufferValid(uint8_t(next)));
++  CHECK(data.input_buffer_read_offset == kHeaderBits + 100);
++  CHECK(data.output_buffer_write_offset == 0);
++  CHECK(XmaContext::stream_packet_advances() == advances + 1);
++}
++
++TEST_CASE("XMA: a one-packet stream without a next packet waits after the header",
++          "[audio][xma]") {
++  XmaFixture fixture;
++  fixture.SetFirstFrame(1, 100);
++  auto input = fixture.MakeData(1, 0, kPacketBits + kHeaderBits);
++  input.input_buffer_1_valid = 0;
++
++  const auto data = fixture.Kick(input);
++
++  CHECK(data.current_buffer == 1);
++  CHECK_FALSE(data.IsAnyInputBufferValid());
++  CHECK(data.input_buffer_read_offset == kHeaderBits);
++}
++
++TEST_CASE("XMA: a larger buffer read past its end is still handled as an error", "[audio][xma]") {
++  XmaFixture fixture;
++  fixture.SetFirstFrame(1, 100);
++  const uint64_t advances = XmaContext::stream_packet_advances();
++
++  const auto data = fixture.Kick(fixture.MakeData(2, 0, 2 * kPacketBits + kHeaderBits));
++
++  CHECK(data.current_buffer == 1);
++  CHECK(data.input_buffer_read_offset == kHeaderBits);
++  CHECK(XmaContext::stream_packet_advances() == advances);
++}
+\ No newline at end of file
+diff --git a/tests/unit/codegen/output_stamp_test.cpp b/tests/unit/codegen/output_stamp_test.cpp
+index d97edb5..99a2cfd 100644
+--- a/tests/unit/codegen/output_stamp_test.cpp
++++ b/tests/unit/codegen/output_stamp_test.cpp
+@@ -224,6 +224,6 @@ TEST_CASE("Depfile escapes characters make treats as syntax", "[output_stamp]")
+   std::ifstream in(depfile, std::ios::binary);
+   std::string content((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+ 
+-  CHECK(content.find("has\ space.toml") != std::string::npos);
+-  CHECK(content.find("hash\#.toml") != std::string::npos);
++  CHECK(content.find(R"(has\ space.toml)") != std::string::npos);
++  CHECK(content.find(R"(hash\#.toml)") != std::string::npos);
+ }
+diff --git a/tests/unit/input/input_system_test.cpp b/tests/unit/input/input_system_test.cpp
+new file mode 100644
+index 0000000..48fca15
+--- /dev/null
++++ b/tests/unit/input/input_system_test.cpp
+@@ -0,0 +1,255 @@
++#include <catch2/catch_test_macros.hpp>
++
++#include <cstdint>
++#include <future>
++#include <map>
++#include <memory>
++#include <vector>
++
++#include <rex/cvar.h>
++#include <rex/input/device_assignment.h>
++#include <rex/input/input_system.h>
++
++REXCVAR_DECLARE(double, left_stick_deadzone_percentage);
++REXCVAR_DECLARE(bool, hid_rumble_enabled);
++REXCVAR_DECLARE(std::string, menu_chord);
++
++using rex::X_RESULT;
++using rex::X_STATUS;
++
++using rex::input::DeviceId;
++using rex::input::DeviceInfo;
++using rex::input::InputDriver;
++using rex::input::InputSystem;
++using rex::input::SlotAssignment;
++using rex::input::X_INPUT_CAPABILITIES;
++using rex::input::X_INPUT_GAMEPAD_A;
++using rex::input::X_INPUT_GAMEPAD_B;
++using rex::input::X_INPUT_STATE;
++using rex::input::X_INPUT_VIBRATION;
++
++namespace {
++
++class FakeDriver final : public InputDriver {
++ public:
++  FakeDriver() : InputDriver(nullptr, 0) {}
++
++  X_STATUS Setup() override { return X_STATUS_SUCCESS; }
++
++  void Add(uint64_t id, uint32_t ordinal = 0) {
++    DeviceInfo info;
++    info.id = static_cast<DeviceId>(id);
++    info.ordinal = ordinal;
++    devices_.push_back(info);
++    states_[static_cast<DeviceId>(id)] = {};
++    X_INPUT_CAPABILITIES caps = {};
++    caps.gamepad.thumb_lx = 32767;
++    caps.gamepad.thumb_ly = 32767;
++    caps.gamepad.thumb_rx = 32767;
++    caps.gamepad.thumb_ry = 32767;
++    capabilities_[static_cast<DeviceId>(id)] = caps;
++  }
++
++  void SetButtons(uint64_t id, uint16_t buttons) {
++    states_[static_cast<DeviceId>(id)].gamepad.buttons = buttons;
++  }
++
++  void Disconnect() { devices_.clear(); }
++
++  void SetStick(uint64_t id, int16_t lx, int16_t ly) {
++    auto& pad = states_[static_cast<DeviceId>(id)].gamepad;
++    pad.thumb_lx = lx;
++    pad.thumb_ly = ly;
++  }
++
++  void EnumerateDevices(std::vector<DeviceInfo>& out) override { out = devices_; }
++
++  X_RESULT GetDeviceState(DeviceId id, X_INPUT_STATE* out_state) override {
++    auto it = states_.find(id);
++    if (it == states_.end()) {
++      return X_ERROR_DEVICE_NOT_CONNECTED;
++    }
++    *out_state = it->second;
++    return X_ERROR_SUCCESS;
++  }
++
++  X_RESULT GetDeviceCapabilities(DeviceId id, uint32_t, X_INPUT_CAPABILITIES* out) override {
++    auto it = capabilities_.find(id);
++    if (it == capabilities_.end()) {
++      return X_ERROR_DEVICE_NOT_CONNECTED;
++    }
++    *out = it->second;
++    return X_ERROR_SUCCESS;
++  }
++
++  X_RESULT SetDeviceVibration(DeviceId id, X_INPUT_VIBRATION* vibration) override {
++    if (states_.find(id) == states_.end()) {
++      return X_ERROR_DEVICE_NOT_CONNECTED;
++    }
++    if (vibration) {
++      last_vibration_ = *vibration;
++    }
++    return X_ERROR_SUCCESS;
++  }
++
++  X_RESULT GetDeviceKeystroke(DeviceId, uint32_t, rex::input::X_INPUT_KEYSTROKE*) override {
++    return X_ERROR_EMPTY;
++  }
++
++  X_INPUT_VIBRATION last_vibration() const { return last_vibration_; }
++
++ private:
++  std::vector<DeviceInfo> devices_;
++  std::map<DeviceId, X_INPUT_STATE> states_;
++  std::map<DeviceId, X_INPUT_CAPABILITIES> capabilities_;
++  X_INPUT_VIBRATION last_vibration_ = {};
++};
++
++std::unique_ptr<InputSystem> SystemWithDriver(FakeDriver** out_driver) {
++  auto system = std::make_unique<InputSystem>(nullptr);
++  auto driver = std::make_unique<FakeDriver>();
++  *out_driver = driver.get();
++  driver->Add(1, 0);
++  system->AddDriver(std::move(driver));
++  system->SetDeviceAssignment(std::make_unique<SlotAssignment>());
++  return system;
++}
++
++}  // namespace
++
++TEST_CASE("InputSystem UI blocker returns neutral guest state", "[input]") {
++  FakeDriver* driver = nullptr;
++  auto system = SystemWithDriver(&driver);
++  driver->SetButtons(1, X_INPUT_GAMEPAD_A);
++
++  system->AddUIInputBlocker();
++  X_INPUT_STATE state = {};
++  CHECK(system->GetState(1, &state) == X_ERROR_DEVICE_NOT_CONNECTED);
++  system->AddUIInputBlocker();
++  system->RemoveUIInputBlocker();
++  REQUIRE(system->GetState(0, &state) == X_ERROR_SUCCESS);
++  REQUIRE(state.gamepad.buttons == 0);
++
++  system->RemoveUIInputBlocker();
++  REQUIRE(system->GetState(0, &state) == X_ERROR_SUCCESS);
++  REQUIRE(static_cast<uint16_t>(state.gamepad.buttons) == 0);
++}
++
++TEST_CASE("InputSystem disconnect and reconnect update the player slot", "[input]") {
++  FakeDriver* driver = nullptr;
++  auto system = SystemWithDriver(&driver);
++  X_INPUT_STATE state{};
++  REQUIRE(system->GetState(0, &state) == X_ERROR_SUCCESS);
++  CHECK(system->GetConnectedUsers().test(0));
++  driver->Disconnect();
++  REQUIRE(system->GetState(0, &state) == X_ERROR_DEVICE_NOT_CONNECTED);
++  CHECK_FALSE(system->GetConnectedUsers().test(0));
++  driver->Add(2);
++  REQUIRE(system->GetState(0, &state) == X_ERROR_SUCCESS);
++  CHECK(system->GetConnectedUsers().test(0));
++}
++
++TEST_CASE("InputSystem guest reads can overlap rumble requests", "[input]") {
++  FakeDriver* driver = nullptr;
++  auto system = SystemWithDriver(&driver);
++  auto poll = std::async(std::launch::async, [&] {
++    X_INPUT_STATE state{};
++    for (int i = 0; i < 1000; ++i)
++      if (system->GetState(0, &state) != X_ERROR_SUCCESS) return false;
++    return true;
++  });
++  X_INPUT_VIBRATION motors{};
++  bool ok = true;
++  for (int i = 0; i < 1000; ++i)
++    ok &= system->SetState(0, &motors) == X_ERROR_SUCCESS;
++  CHECK(ok);
++  CHECK(poll.get());
++}
++
++TEST_CASE("InputSystem consumed buttons clear after release", "[input]") {
++  FakeDriver* driver = nullptr;
++  auto system = SystemWithDriver(&driver);
++  driver->SetButtons(1, X_INPUT_GAMEPAD_A);
++
++  system->AddUIInputBlocker();
++  system->RemoveUIInputBlocker();
++
++  X_INPUT_STATE state = {};
++  REQUIRE(system->GetState(0, &state) == X_ERROR_SUCCESS);
++  REQUIRE(static_cast<uint16_t>(state.gamepad.buttons) == 0);
++
++  driver->SetButtons(1, 0);
++  REQUIRE(system->GetState(0, &state) == X_ERROR_SUCCESS);
++  REQUIRE(state.gamepad.buttons == 0);
++
++  driver->SetButtons(1, X_INPUT_GAMEPAD_A);
++  REQUIRE(system->GetState(0, &state) == X_ERROR_SUCCESS);
++  REQUIRE(static_cast<uint16_t>(state.gamepad.buttons) == X_INPUT_GAMEPAD_A);
++}
++
++TEST_CASE("InputSystem optional stick deadzone", "[input]") {
++  FakeDriver* driver = nullptr;
++  auto system = SystemWithDriver(&driver);
++  driver->SetStick(1, 1000, 0);
++
++  const double saved = REXCVAR_GET(left_stick_deadzone_percentage);
++  REXCVAR_SET(left_stick_deadzone_percentage, 0.5);
++
++  X_INPUT_STATE state = {};
++  REQUIRE(system->GetState(0, &state) == X_ERROR_SUCCESS);
++  REQUIRE(state.gamepad.thumb_lx == 0);
++
++  driver->SetStick(1, -1000, -9000);
++  REQUIRE(system->GetState(0, &state) == X_ERROR_SUCCESS);
++  REQUIRE(state.gamepad.thumb_lx == 0);
++  REQUIRE(state.gamepad.thumb_ly == 0);
++  driver->SetStick(1, -12000, 12000);
++  REQUIRE(system->GetState(0, &state) == X_ERROR_SUCCESS);
++  REQUIRE(state.gamepad.thumb_lx == -12000);
++  REQUIRE(state.gamepad.thumb_ly == 12000);
++
++  driver->SetStick(1, 20000, 0);
++  REQUIRE(system->GetState(0, &state) == X_ERROR_SUCCESS);
++  REQUIRE(state.gamepad.thumb_lx == 20000);
++
++  REXCVAR_SET(left_stick_deadzone_percentage, saved);
++}
++
++TEST_CASE("InputSystem guest poll lock allows same-thread re-entry", "[input]") {
++  FakeDriver* driver = nullptr;
++  auto system = SystemWithDriver(&driver);
++  driver->SetButtons(1, X_INPUT_GAMEPAD_B);
++
++  const auto saved_chord = REXCVAR_GET(menu_chord);
++  REXCVAR_SET(menu_chord, "b");
++
++  bool reentered = false;
++  system->SetMenuChordCallback([&]() {
++    X_INPUT_CAPABILITIES caps = {};
++    reentered = system->GetCapabilities(0, 0, &caps) == X_ERROR_SUCCESS;
++  });
++
++  X_INPUT_STATE state = {};
++  REQUIRE(system->GetState(0, &state) == X_ERROR_SUCCESS);
++  REQUIRE(reentered);
++
++  REXCVAR_SET(menu_chord, saved_chord);
++}
++
++TEST_CASE("InputSystem vibration toggle respects settings cvar", "[input]") {
++  FakeDriver* driver = nullptr;
++  auto system = SystemWithDriver(&driver);
++  const bool saved = REXCVAR_GET(hid_rumble_enabled);
++  REXCVAR_SET(hid_rumble_enabled, true);
++
++  X_INPUT_VIBRATION buzz = {};
++  buzz.left_motor_speed = 0xFFFF;
++  REQUIRE(system->SetState(0, &buzz) == X_ERROR_SUCCESS);
++  REQUIRE(driver->last_vibration().left_motor_speed == 0xFFFF);
++
++  system->ToggleVibration();
++  REQUIRE(!system->GetVibrationEnabled());
++  REQUIRE(driver->last_vibration().left_motor_speed == 0);
++
++  REXCVAR_SET(hid_rumble_enabled, saved);
++}
+diff --git a/thirdparty/CMakeLists.txt b/thirdparty/CMakeLists.txt
+index 974cd42..670f151 100644
+--- a/thirdparty/CMakeLists.txt
++++ b/thirdparty/CMakeLists.txt
+@@ -314,7 +314,7 @@ set(SDL_OPENGLES OFF CACHE BOOL "" FORCE)
+ 
+ # Disable dummy drivers
+ set(SDL_DISKAUDIO OFF CACHE BOOL "" FORCE)
+-set(SDL_DUMMYAUDIO OFF CACHE BOOL "" FORCE)
++set(SDL_DUMMYAUDIO ${REXGLUE_BUILD_TESTS} CACHE BOOL "" FORCE)
+ set(SDL_DUMMYVIDEO OFF CACHE BOOL "" FORCE)
+ 
+ # Linux video and audio backends. Both video drivers are always built so the
