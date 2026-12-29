@@ -39,7 +39,7 @@ exited with code 0 after SIGTERM. The SDK logged callback delivery warnings
 during teardown. A separate run under concurrent build load had 75 ms of
 inserted silence in its first window and none later.
 
-### Downtown comparison on 29 December 2026
+### Downtown comparison before the skater selection fix
 
 Two 120-second Windows D3D12 playtests used identical executables, DLLs,
 initial settings, disposable save and button sequence. Both selected
@@ -81,6 +81,54 @@ Use `--seed-run` separately to copy the test profile. Omit `--seed-cache` for
 a cold run. The optional `--max-frame-ms` checks the recorded maximum across
 startup and play. Each interval of at least 50 ms also logs the previous swap,
 limiter wait and remaining time. Avoid screenshots during timing comparisons.
+
+### Skater selection on 29 December 2026
+
+The first skater frame needs to read back luminance for bloom. The graphics
+thread used to compile render-target transfer and dump pipelines while the
+render thread waited for that readback. The D3D12 and Vulkan backends now
+prepare the menu combinations when they initialize Skate's shader storage.
+This moves some driver work to startup. Bloom, the readback fence and the
+normal memory allocation settings are unchanged.
+
+The achievement overlay also requested continuous redraws with an empty
+queue. On this Windows PC, Vulkan presented the same image up to six times
+per guest frame. With the queue empty it now presents at the game's cadence.
+Incoming notifications request an immediate UI paint and keep animating
+until the queue is empty.
+
+Run one game instance at a time. With a disposable save and prepared local
+cache, open Skater Select from the title screen in a test build. This command
+enables the timing checks.
+
+```sh
+python tools/smoke.py --profile performance --backend d3d12 --playtest --skip-intro --seconds 65 --seed-run work/save --seed-cache work/seed --max-selection-ms 50 --max-p95-ms 36
+```
+
+Use the folders from your own runs. In a second terminal, send
+`python tools/test_pad.py PATH start` once the title is ready. The Windows
+tests pressed Start at 46 and 49 seconds, then Down and A at 52 seconds.
+The gate measures 30 consecutive guest swap intervals beginning with the
+interval containing player one's transition from title presence to skater
+selection. A missing or incomplete sample fails the gate. A full-run limit
+such as `--max-frame-ms 100` checks other loading pauses separately.
+
+| Backend | Selection maximum | Longest interval across run | Worst five-second p95 after startup |
+|---|---:|---:|---:|
+| D3D12, 118 seconds | 33.47 ms | 77.60 ms | 33.60 ms |
+| Vulkan, 63 seconds | 33.50 ms | 36.76 ms | 33.51 ms |
+
+Both tests used the 30 FPS performance profile on a Windows RTX 4070.
+The D3D12 run continued into Downtown Freeskate and averaged 29.99 guest
+swaps per second after startup. With 4× scene MSAA retained, a separate
+D3D12 test measured 40.20 ms at selection, down from 137.45 ms before
+the warmup. A simultaneous launch of another game instance disrupted
+whole-run timing in earlier tests of both backends.
+
+The Linux playtest reached the saved-skater list with 212 Vulkan pipelines.
+WSL2 used Mesa llvmpipe and sustained roughly 9 FPS in the 3D menu. Its
+30-frame selection maximum was 123.39 ms. This verifies navigation only.
+The Ally still needs a hardware timing pass.
 
 ## Native Linux handheld build
 

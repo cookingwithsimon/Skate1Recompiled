@@ -226,6 +226,95 @@ index 7967390..cac60c7 100644
    void set_is_allocated(bool is_allocated) {
      is_allocated_.store(is_allocated, std::memory_order_release);
    }
+diff --git a/include/rex/graphics/d3d12/render_target_cache.h b/include/rex/graphics/d3d12/render_target_cache.h
+index cd7693a..85a063a 100644
+--- a/include/rex/graphics/d3d12/render_target_cache.h
++++ b/include/rex/graphics/d3d12/render_target_cache.h
+@@ -49,6 +49,7 @@ class D3D12RenderTargetCache final : public RenderTargetCache {
+   ~D3D12RenderTargetCache() override;
+ 
+   bool Initialize();
++  void WarmSkate1Menu();
+   void Shutdown(bool from_destructor = false);
+ 
+   void CompletedSubmissionUpdated();
+diff --git a/include/rex/graphics/pipeline/render_target/skate1.h b/include/rex/graphics/pipeline/render_target/skate1.h
+new file mode 100644
+index 0000000..1dfe01c
+--- /dev/null
++++ b/include/rex/graphics/pipeline/render_target/skate1.h
+@@ -0,0 +1,71 @@
++#pragma once
++
++#include <rex/graphics/xenos.h>
++
++namespace rex::graphics {
++
++// The first 3D menu frame immediately reads back luminance. Its EDRAM
++// transfers must be ready before that fence, independently of guest shaders.
++// Use formats and sample counts, not persisted backend-specific bitfields.
++template <typename Shader, typename Mode, typename Dump, typename TransferFn, typename DumpFn>
++void WarmSkate1MenuTransfers(bool stencil_export, TransferFn transfer, DumpFn dump) {
++  struct Target {
++    bool depth;
++    xenos::MsaaSamples samples;
++    uint32_t format;
++  };
++  constexpr auto rgba = uint32_t(xenos::ColorRenderTargetFormat::k_8_8_8_8);
++  constexpr auto rg = uint32_t(xenos::ColorRenderTargetFormat::k_16_16);
++  constexpr auto z = uint32_t(xenos::DepthRenderTargetFormat::kD24S8);
++  constexpr Target color{false, xenos::MsaaSamples::k1X, rgba};
++  constexpr Target color4{false, xenos::MsaaSamples::k4X, rgba};
++  constexpr Target pair{false, xenos::MsaaSamples::k1X, rg};
++  constexpr Target depth{true, xenos::MsaaSamples::k1X, z};
++  constexpr Target depth4{true, xenos::MsaaSamples::k4X, z};
++
++  auto warm = [&](Target src, Target dst) {
++    Shader shader;
++    shader.source_resource_format = src.format;
++    shader.source_msaa_samples = src.samples;
++    shader.dest_resource_format = dst.format;
++    shader.dest_msaa_samples = dst.samples;
++    if (dst.depth) {
++      shader.mode = src.depth ? Mode::kDepthToDepth : Mode::kColorToDepth;
++      transfer(shader, true);
++      if (!stencil_export) {
++        shader.mode = src.depth ? Mode::kDepthToStencilBit : Mode::kColorToStencilBit;
++        transfer(shader, true);
++      }
++    } else {
++      shader.mode = src.depth ? Mode::kDepthToColor : Mode::kColorToColor;
++      transfer(shader, false);
++    }
++  };
++
++  // Title movie, then the skater and post-processing passes.
++  warm(depth4, depth);
++  warm(color4, color);
++  warm(depth, depth4);
++  warm(color, color4);
++  for (auto src : {color, pair, depth4}) {
++    warm(src, color);
++    warm(src, pair);
++    warm(src, depth4);
++    if (!src.depth) warm(src, depth);
++  }
++  warm(depth, pair);
++
++  warm(pair, color4);
++  warm(depth4, color4);
++  warm(color4, depth4);
++
++  for (auto src : {color, depth4, pair, color4}) {
++    Dump key;
++    key.is_depth = src.depth;
++    key.msaa_samples = src.samples;
++    key.resource_format = src.format;
++    dump(key);
++  }
++}
++
++}  // namespace rex::graphics
 diff --git a/include/rex/graphics/pipeline/texture/cache.h b/include/rex/graphics/pipeline/texture/cache.h
 index 2f6a5a8..3a496c1 100644
 --- a/include/rex/graphics/pipeline/texture/cache.h
@@ -252,6 +341,18 @@ index 2f6a5a8..3a496c1 100644
    uint64_t textures_total_host_memory_usage_ = 0;
  
    Texture* texture_used_first_ = nullptr;
+diff --git a/include/rex/graphics/vulkan/render_target_cache.h b/include/rex/graphics/vulkan/render_target_cache.h
+index 6ca53eb..730bece 100644
+--- a/include/rex/graphics/vulkan/render_target_cache.h
++++ b/include/rex/graphics/vulkan/render_target_cache.h
+@@ -92,6 +92,7 @@ class VulkanRenderTargetCache final : public RenderTargetCache {
+   // Transient descriptor set layouts must be initialized in the command
+   // processor.
+   bool Initialize(uint32_t shared_memory_binding_count);
++  void WarmSkate1Menu();
+   void Shutdown(bool from_destructor = false);
+   void ClearCache() override;
+ 
 diff --git a/include/rex/input/input_system.h b/include/rex/input/input_system.h
 index 6563bf3..42eb70e 100644
 --- a/include/rex/input/input_system.h
@@ -380,6 +481,33 @@ index 453c210..32891d3 100644
  // Bump on any change to GpuCreateInfo or to the IGraphicsSystem interface.
  inline constexpr uint32_t kGpuPluginAbiVersion = 1;
  
+diff --git a/include/rex/ui/overlay/achievement_toast.h b/include/rex/ui/overlay/achievement_toast.h
+index 7642601..13f95e7 100644
+--- a/include/rex/ui/overlay/achievement_toast.h
++++ b/include/rex/ui/overlay/achievement_toast.h
+@@ -32,6 +32,13 @@ class AchievementToastDialog : public AchievementNotificationDialog {
+                          rex::Runtime* runtime);
+   ~AchievementToastDialog() override;
+ 
++  // The notification dialog stays registered even when nothing is visible.
++  // An idle dialog must not keep presenting the same guest frame.
++  bool WantsContinuousRepaint() const override {
++    std::lock_guard<std::mutex> lock(mutex_);
++    return !queue_.empty();
++  }
++
+   // Thread-safe: safe to call from any thread, including guest threads.
+   void Push(const rex::system::AchievementEvent& event) override;
+ 
+@@ -47,7 +54,7 @@ class AchievementToastDialog : public AchievementNotificationDialog {
+     std::optional<std::chrono::steady_clock::time_point> visible_since;
+   };
+ 
+-  std::mutex mutex_;
++  mutable std::mutex mutex_;
+   std::deque<PendingToast> queue_;
+   AchievementIconCache icon_cache_;
+ };
 diff --git a/src/audio/audio_system.cpp b/src/audio/audio_system.cpp
 index da8bc38..b7dab81 100644
 --- a/src/audio/audio_system.cpp
@@ -878,7 +1006,7 @@ index 7de6c26..bfccca8 100644
  
    return true;
 diff --git a/src/graphics/d3d12/command_processor.cpp b/src/graphics/d3d12/command_processor.cpp
-index dcbcb20..aa746fe 100644
+index dcbcb20..2416a12 100644
 --- a/src/graphics/d3d12/command_processor.cpp
 +++ b/src/graphics/d3d12/command_processor.cpp
 @@ -33,6 +33,7 @@
@@ -889,7 +1017,15 @@ index dcbcb20..aa746fe 100644
  #include <rex/system/kernel_state.h>
  #include <rex/ui/d3d12/d3d12_presenter.h>
  #include <rex/ui/d3d12/d3d12_util.h>
-@@ -3308,7 +3309,7 @@ bool D3D12CommandProcessor::IssueCopy() {
+@@ -206,6 +207,7 @@ void D3D12CommandProcessor::InitializeShaderStorage(const std::filesystem::path&
+                                                     uint32_t title_id, bool blocking) {
+   CommandProcessor::InitializeShaderStorage(cache_root, title_id, blocking);
+   pipeline_cache_->InitializeShaderStorage(cache_root, title_id, blocking);
++  if (title_id == 0x45410813) render_target_cache_->WarmSkate1Menu();
+ }
+ 
+ bool D3D12CommandProcessor::ExecutePacketType3_EVENT_WRITE_ZPD(memory::RingBuffer* reader,
+@@ -3308,7 +3310,7 @@ bool D3D12CommandProcessor::IssueCopy() {
    // of gameplay/scaling state.
    const bool force_readback_window =
        REXCVAR_GET(native_render_force_resolve_readback_max_length) > 0 ||
@@ -898,7 +1034,7 @@ index dcbcb20..aa746fe 100644
    if (readback_mode == ReadbackResolveMode::kDisabled && !force_readback_window &&
        (!texture_cache_->IsDrawResolutionScaled() || gameplay_state_active)) {
      uint32_t written_address, written_length;
-@@ -3406,10 +3407,12 @@ bool D3D12CommandProcessor::IssueCopy_ReadbackResolvePath() {
+@@ -3406,10 +3408,12 @@ bool D3D12CommandProcessor::IssueCopy_ReadbackResolvePath() {
                                            : " (above window cap - GPU only)");
        }
      }
@@ -913,6 +1049,33 @@ index dcbcb20..aa746fe 100644
      if (!force_scaled_resolve_cpu_copy && !force_window_cpu_copy && !force_length_cpu_copy) {
        return true;
      }
+diff --git a/src/graphics/d3d12/render_target_cache.cpp b/src/graphics/d3d12/render_target_cache.cpp
+index 7b3aaa2..caa1c3c 100644
+--- a/src/graphics/d3d12/render_target_cache.cpp
++++ b/src/graphics/d3d12/render_target_cache.cpp
+@@ -26,6 +26,7 @@
+ #include <rex/graphics/d3d12/command_processor.h>
+ #include <rex/graphics/d3d12/deferred_command_list.h>
+ #include <rex/graphics/d3d12/render_target_cache.h>
++#include <rex/graphics/pipeline/render_target/skate1.h>
+ #include <rex/graphics/d3d12/texture_cache.h>
+ #include <rex/graphics/flags.h>
+ #include <rex/graphics/format/dxbc.h>
+@@ -960,6 +961,14 @@ bool D3D12RenderTargetCache::Initialize() {
+   return true;
+ }
+ 
++void D3D12RenderTargetCache::WarmSkate1Menu() {
++  if (path_ != Path::kHostRenderTargets) return;
++  WarmSkate1MenuTransfers<TransferShaderKey, TransferMode, DumpPipelineKey>(
++      use_stencil_reference_output_,
++      [this](TransferShaderKey shader, bool) { GetOrCreateTransferPipelines(shader); },
++      [this](DumpPipelineKey key) { GetOrCreateDumpPipeline(key); });
++}
++
+ void D3D12RenderTargetCache::Shutdown(bool from_destructor) {
+   ui::d3d12::util::ReleaseAndNull(resolve_rov_clear_64bpp_pipeline_);
+   ui::d3d12::util::ReleaseAndNull(resolve_rov_clear_32bpp_pipeline_);
 diff --git a/src/graphics/pipeline/texture/cache.cpp b/src/graphics/pipeline/texture/cache.cpp
 index 51c06a6..7c20403 100644
 --- a/src/graphics/pipeline/texture/cache.cpp
@@ -1009,7 +1172,7 @@ index 51c06a6..7c20403 100644
  
  bool TextureCache::LoadTextureData(Texture& texture) {
 diff --git a/src/graphics/vulkan/command_processor.cpp b/src/graphics/vulkan/command_processor.cpp
-index a276900..bc7a7ae 100644
+index a276900..a509359 100644
 --- a/src/graphics/vulkan/command_processor.cpp
 +++ b/src/graphics/vulkan/command_processor.cpp
 @@ -53,6 +53,7 @@
@@ -1020,7 +1183,15 @@ index a276900..bc7a7ae 100644
  #include <rex/system/kernel_state.h>
  #include <rex/types.h>
  #include <rex/memory/utils.h>
-@@ -5222,7 +5223,7 @@ bool VulkanCommandProcessor::IssueCopy() {
+@@ -886,6 +887,7 @@ void VulkanCommandProcessor::InitializeShaderStorage(const std::filesystem::path
+                                                      uint32_t title_id, bool blocking) {
+   CommandProcessor::InitializeShaderStorage(cache_root, title_id, blocking);
+   pipeline_cache_->InitializeShaderStorage(cache_root, title_id, blocking);
++  if (title_id == 0x45410813) render_target_cache_->WarmSkate1Menu();
+ }
+ 
+ bool VulkanCommandProcessor::ExecutePacketType3_EVENT_WRITE_ZPD(memory::RingBuffer* reader,
+@@ -5222,7 +5224,7 @@ bool VulkanCommandProcessor::IssueCopy() {
    // of gameplay/scaling state.
    const bool force_readback_window =
        REXCVAR_GET(native_render_force_resolve_readback_max_length) > 0 ||
@@ -1029,7 +1200,7 @@ index a276900..bc7a7ae 100644
    if (readback_mode == ReadbackResolveMode::kDisabled && !force_readback_window &&
        (!texture_cache_->IsDrawResolutionScaled() || gameplay_state_active)) {
      uint32_t written_address = 0;
-@@ -5566,7 +5567,6 @@ bool VulkanCommandProcessor::IssueCopy_ReadbackResolvePath() {
+@@ -5566,7 +5568,6 @@ bool VulkanCommandProcessor::IssueCopy_ReadbackResolvePath() {
    ReadbackResolveMode readback_mode =
        ResolveAutoReadbackMode(GetReadbackResolveMode(REXCVAR_GET(vulkan_readback_resolve)),
                                kernel_state_);
@@ -1037,7 +1208,7 @@ index a276900..bc7a7ae 100644
    bool force_scaled_resolve_cpu_copy = false;
    bool force_window_cpu_copy = false;
    if (readback_mode == ReadbackResolveMode::kDisabled) {
-@@ -5606,16 +5606,17 @@ bool VulkanCommandProcessor::IssueCopy_ReadbackResolvePath() {
+@@ -5606,16 +5607,17 @@ bool VulkanCommandProcessor::IssueCopy_ReadbackResolvePath() {
          REXCVAR_GET(native_render_force_resolve_readback_max_length);
      force_window_cpu_copy = force_readback_max_length > 0 &&
                              written_length <= uint32_t(force_readback_max_length);
@@ -1058,7 +1229,7 @@ index a276900..bc7a7ae 100644
      if (force_scaled_resolve_cpu_copy || force_window_cpu_copy) {
        log_readback_decision(
            force_scaled_resolve_cpu_copy ? "targeted-scaled-resolve-full" : "forced-window-full",
-@@ -5932,10 +5933,9 @@ bool VulkanCommandProcessor::IssueCopy_ReadbackResolvePath() {
+@@ -5932,10 +5934,9 @@ bool VulkanCommandProcessor::IssueCopy_ReadbackResolvePath() {
      }
    }
  
@@ -1072,6 +1243,44 @@ index a276900..bc7a7ae 100644
    log_readback_decision(should_copy ? "copy-guest-memory" : "cache-hit-skip", readback_mode,
                          is_cache_miss, should_copy, uint32_t(resolve_key));
    if (should_copy && readback.buffers[read_index] != VK_NULL_HANDLE &&
+diff --git a/src/graphics/vulkan/render_target_cache.cpp b/src/graphics/vulkan/render_target_cache.cpp
+index 51fce31..f0bc473 100644
+--- a/src/graphics/vulkan/render_target_cache.cpp
++++ b/src/graphics/vulkan/render_target_cache.cpp
+@@ -32,6 +32,7 @@
+ #include <rex/graphics/vulkan/command_processor.h>
+ #include <rex/graphics/vulkan/deferred_command_buffer.h>
+ #include <rex/graphics/vulkan/render_target_cache.h>
++#include <rex/graphics/pipeline/render_target/skate1.h>
+ #include <rex/graphics/xenos.h>
+ #include <rex/logging.h>
+ #include <rex/math.h>
+@@ -1002,6 +1003,25 @@ bool VulkanRenderTargetCache::Initialize(uint32_t shared_memory_binding_count) {
+   return true;
+ }
+ 
++void VulkanRenderTargetCache::WarmSkate1Menu() {
++  if (path_ != Path::kHostRenderTargets) return;
++  WarmSkate1MenuTransfers<TransferShaderKey, TransferMode, DumpPipelineKey>(
++      command_processor_.GetVulkanDevice()->extensions().ext_EXT_shader_stencil_export,
++      [this](TransferShaderKey shader, bool depth) {
++        RenderPassKey pass;
++        pass.msaa_samples = shader.dest_msaa_samples;
++        pass.depth_and_color_used = depth ? 0b1 : 0b10;
++        if (depth) {
++          pass.depth_format = xenos::DepthRenderTargetFormat(shader.dest_resource_format);
++        } else {
++          pass.color_0_view_format = xenos::ColorRenderTargetFormat(shader.dest_resource_format);
++          pass.color_rts_use_transfer_formats = 1;
++        }
++        GetTransferPipelines(TransferPipelineKey(pass, shader));
++      },
++      [this](DumpPipelineKey key) { GetDumpPipeline(key); });
++}
++
+ void VulkanRenderTargetCache::Shutdown(bool from_destructor) {
+   const ui::vulkan::VulkanDevice* const vulkan_device = command_processor_.GetVulkanDevice();
+   const ui::vulkan::VulkanDevice::Functions& dfn = vulkan_device->functions();
 diff --git a/src/input/input_system.cpp b/src/input/input_system.cpp
 index bd10093..37d1173 100644
 --- a/src/input/input_system.cpp
@@ -1661,6 +1870,31 @@ index 754fa13..81b0605 100644
  namespace {
  
  // Plugin binaries follow the SDK's per-config postfix convention; this TU is
+diff --git a/src/ui/rex_app.cpp b/src/ui/rex_app.cpp
+index 363830e..dfc461e 100644
+--- a/src/ui/rex_app.cpp
++++ b/src/ui/rex_app.cpp
+@@ -913,10 +913,16 @@ void ReXApp::LaunchModule() {
+         runtime_->kernel_state()) {
+       std::weak_ptr<ui::AchievementNotificationDialog> notification = achievement_notification_;
+       achievement_notification_listener_ = achievements().RegisterNotificationCallback(
+-          [notification](const rex::system::AchievementEvent& event) {
+-            if (auto dialog = notification.lock()) {
+-              dialog->Push(event);
+-            }
++          [notification, context = &app_context(), window = window_.get()](
++              const rex::system::AchievementEvent& event) {
++            // Wake the idle overlay even if guest swaps have stopped. The UI
++            // thread releases the dialog before tearing down the window.
++            context->CallInUIThread([notification, window, event]() {
++              if (auto dialog = notification.lock()) {
++                dialog->Push(event);
++                if (window) window->RequestPresenterUIPaintFromUIThread();
++              }
++            });
+           });
+     }
+ 
 diff --git a/tests/unit/CMakeLists.txt b/tests/unit/CMakeLists.txt
 index 7bd264b..6a8b261 100644
 --- a/tests/unit/CMakeLists.txt

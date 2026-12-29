@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <thread>
 
@@ -115,6 +116,23 @@ struct FrameLimiter {
 };
 thread_local FrameLimiter limiter;
 
+std::atomic<bool> selection_pending{false};
+
+void RecordSelection(double ms) {
+  // Count the entire interval straddling the request, including time spent
+  // waiting for the first new frame. Only publish a complete 30-frame window.
+  thread_local std::array<double, 30> frames;
+  thread_local size_t count = frames.size();
+  if (selection_pending.exchange(false, std::memory_order_relaxed)) count = 0;
+  if (count == frames.size()) return;
+  frames[count++] = ms;
+  if (count != frames.size()) return;
+  REXLOG_INFO("Skate 1 selection: n={} max_ms={:.2f} over_50ms={} over_100ms={}",
+              count, *std::max_element(frames.begin(), frames.end()),
+              std::count_if(frames.begin(), frames.end(), [](double v) { return v >= 50; }),
+              std::count_if(frames.begin(), frames.end(), [](double v) { return v >= 100; }));
+}
+
 void RecordSwap(SwapClock::time_point now, SwapClock::duration last_swap,
                 SwapClock::duration waited) {
   using Millis = std::chrono::duration<double, std::milli>;
@@ -125,6 +143,7 @@ void RecordSwap(SwapClock::time_point now, SwapClock::duration last_swap,
   if (now == previous) return;
   const auto interval = now - previous;
   samples[count++] = Millis(interval).count();
+  RecordSelection(samples[count - 1]);
   if (interval >= std::chrono::milliseconds(50)) {
     REXLOG_INFO("Skate 1 long frame: ms={:.2f} previous_swap_ms={:.2f} "
                 "between_swaps_ms={:.2f} limiter_ms={:.2f}",
@@ -151,6 +170,18 @@ void RecordSwap(SwapClock::time_point now, SwapClock::duration last_swap,
 #ifdef SKATE1_PLAYTEST
 void Skate1PlaytestFrame();
 #endif
+
+// The presence worker sets context 0x8001 to 0 when player one opens
+// skater selection. Repeated Start presses during loading don't count.
+REX_HOOK_RAW(sub_82DF7DE8) {
+  if (ctx.r3.u32 == 0 && ctx.r4.u32 == 0x8001 && REXCVAR_GET(skate1_frame_stats)) {
+    // The worker may resend the same presence after loading a save.
+    thread_local bool at_title = false;
+    if (at_title && ctx.r5.u32 == 0) selection_pending.store(true, std::memory_order_relaxed);
+    at_title = ctx.r5.u32 == 0xD;
+  }
+  __imp__sub_82DF7DE8(ctx, base);
+}
 
 // In sub_82BB9490 the render thread reads its frame timer here, takes
 // the same critical section as the main thread at 82BB9568, then calls

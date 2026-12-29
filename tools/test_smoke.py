@@ -8,6 +8,26 @@ import smoke
 
 
 class SmokeTests(unittest.TestCase):
+    def test_selection_limit_only_measures_selection_frames(self):
+        log = ("Skate 1 long frame: ms=500.00\n"
+               "[info] Skate 1 selection: n=30 max_ms=104.25 over_50ms=2 over_100ms=1\r\n"
+               "Skate 1 selection: n=30 max_ms=60.00 over_50ms=1 over_100ms=0")
+        result = smoke.summarize(log)["selection"]
+        self.assertEqual(result, dict(transitions=2, frames=60, worst_frame_ms=104.25,
+                                      total_over_50ms=3, total_over_100ms=1))
+        self.assertTrue(smoke.within_frame_limit(result, 104.25))
+        self.assertFalse(smoke.within_frame_limit(result, 104))
+
+    def test_selection_limit_requires_complete_measurements(self):
+        good = "Skate 1 selection: n=30 max_ms=35.00 over_50ms=0 over_100ms=0\n"
+        self.assertTrue(smoke.within_frame_limit(smoke.selection_metrics(good), 40))
+        self.assertTrue(smoke.within_frame_limit(None, None))
+        for log in ("", good + "Skate 1 selection:", good + good.split(" over_100ms")[0],
+                    good.replace("n=30", "n=29"), good.replace("35.00", "nan"),
+                    good.replace("over_100ms=0", "over_100ms=1")):
+            with self.subTest(log=log):
+                self.assertFalse(smoke.within_frame_limit(smoke.selection_metrics(log), 40))
+
     @staticmethod
     def _swap_line(**fields):
         base = dict(n=150, seconds=5.0, fps=30, median_ms=33.33, p95_ms=33.5, p99_ms=34,

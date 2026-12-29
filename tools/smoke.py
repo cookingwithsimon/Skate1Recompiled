@@ -37,6 +37,7 @@ def summarize(log):
         backend=backend[1] if backend else None,
         loaded="XEX image loaded at" in log,
         swaps=re.findall(r"Skate 1 swaps: ([^\r\n]+)", log),
+        selection=selection_metrics(log),
         audio=re.findall(r"Audio stats [^\r\n]+", log),
         xma_errors=log.count("old: input offset"),
         skipped_logos=sorted(set(re.findall(r"Skate 1 skipped startup movie (\d+)", log))),
@@ -69,12 +70,9 @@ def seed_cache_from_portable(seed_run, run):
     shutil.copytree(src, dst)
 
 
-def hitch_metrics(swaps):
-    """Per-window hitch counts across every swap log line, including startup."""
-    if len(swaps) < 3:
-        return None
+def hitch_rows(windows):
     rows = []
-    for window in swaps:
+    for window in windows:
         fields = dict(re.findall(r"(\w+)=(\S+)", window))
         try:
             max_ms = float(fields["max_ms"])
@@ -83,13 +81,38 @@ def hitch_metrics(swaps):
             count = int(fields["n"])
         except (KeyError, ValueError):
             return None
-        if not math.isfinite(max_ms) or max_ms <= 0 or not 0 <= over_100 <= over_50 <= count:
+        if (not math.isfinite(max_ms) or max_ms <= 0 or count <= 0
+                or not 0 <= over_100 <= over_50 <= count):
             return None
-        rows.append(dict(max_ms=max_ms, over_50ms=over_50, over_100ms=over_100))
+        rows.append(dict(n=count, max_ms=max_ms, over_50ms=over_50, over_100ms=over_100))
+    return rows
+
+
+def hitch_totals(rows):
     return dict(worst_frame_ms=max(r["max_ms"] for r in rows),
-                startup_worst_frame_ms=max(r["max_ms"] for r in rows[:2]),
                 total_over_50ms=sum(r["over_50ms"] for r in rows),
                 total_over_100ms=sum(r["over_100ms"] for r in rows))
+
+
+def hitch_metrics(swaps):
+    """Per-window hitch counts across every swap log line, including startup."""
+    rows = hitch_rows(swaps)
+    if not rows or len(rows) < 3:
+        return None
+    return dict(hitch_totals(rows), startup_worst_frame_ms=max(r["max_ms"] for r in rows[:2]))
+
+
+def selection_metrics(log):
+    """Each completed skater selection produces a separate timing window."""
+    rows = hitch_rows(re.findall(r"Skate 1 selection:([^\r\n]*)", log))
+    if not rows or any(row["n"] != 30 for row in rows):
+        return None
+    return dict(hitch_totals(rows), transitions=len(rows), frames=sum(r["n"] for r in rows))
+
+
+def within_frame_limit(metrics, limit):
+    return limit is None or (metrics is not None and "worst_frame_ms" in metrics
+                             and metrics["worst_frame_ms"] <= limit)
 
 
 def pacing_summary(swaps, log=""):
@@ -155,6 +178,8 @@ def main():
                         help="Fail if any five-second window after warmup exceeds this p95")
     parser.add_argument("--max-frame-ms", type=float,
                         help="Fail if any logged window exceeds this longest frame time")
+    parser.add_argument("--max-selection-ms", type=float,
+                        help="Require skater selection timing and limit its longest frame in ms")
     parser.add_argument("--skip-intro", action="store_true")
     parser.add_argument("--playtest", action="store_true", help="Enable a SKATE1_PLAYTEST build")
     parser.add_argument("--seed-run", type=Path, help="Copy saves from a previous portable smoke run")
@@ -171,6 +196,9 @@ def main():
     if args.max_frame_ms is not None and (not math.isfinite(args.max_frame_ms)
                                           or args.max_frame_ms <= 0 or args.seconds < 20):
         parser.error("--max-frame-ms needs a positive threshold and at least 20 seconds")
+    if args.max_selection_ms is not None and (not math.isfinite(args.max_selection_ms)
+                                              or args.max_selection_ms <= 0):
+        parser.error("--max-selection-ms needs a positive finite threshold")
     if not (args.game / "default.xex").is_file() or args.seconds < 10:
         parser.error("Provide an extracted game and at least 10 seconds")
     work = ROOT / "work"
@@ -230,9 +258,9 @@ def main():
                      for p in sorted((run / "logs").glob("*.log")))
     report = summarize(logs)
     timing = pacing_summary(report["swaps"], logs)
-    hitch_ok = timing and "worst_frame_ms" in timing
     report.update(pacing=timing, frame_cap=settings.get("frame_rate_cap", 0),
-                  max_p95_ms=args.max_p95_ms, max_frame_ms=args.max_frame_ms)
+                  max_p95_ms=args.max_p95_ms, max_frame_ms=args.max_frame_ms,
+                  max_selection_ms=args.max_selection_ms)
     report.update(profile=args.profile, seconds=args.seconds, exited=proc.returncode,
                   expected_logos=expected_logos(settings) if args.skip_intro else [],
                   survived=survived, forced_shutdown=timed_out)
@@ -242,8 +270,8 @@ def main():
                             and not report["unknown_settings"] and not report["photo_timeouts"]
                             and (args.max_p95_ms is None or
                                  (timing and timing["worst_window_p95_ms"] <= args.max_p95_ms))
-                            and (args.max_frame_ms is None or
-                                 (hitch_ok and timing["worst_frame_ms"] <= args.max_frame_ms))
+                            and within_frame_limit(timing, args.max_frame_ms)
+                            and within_frame_limit(report["selection"], args.max_selection_ms)
                             and report["skipped_logos"] == report["expected_logos"])
     (run / "report.json").write_text(json.dumps(report, indent=2))
     print(json.dumps(report, indent=2))
