@@ -130,6 +130,57 @@ WSL2 used Mesa llvmpipe and sustained roughly 9 FPS in the 3D menu. Its
 30-frame selection maximum was 123.39 ms. This verifies navigation only.
 The Ally still needs a hardware timing pass.
 
+### Downtown load after the small-block allocator change
+
+The 77.60 ms guest frame in the previous D3D12 run occurred during city
+setup. A separate trace showed the GPU command processor idle while the
+render thread repeatedly waited on the small-block pool. Loading and
+rendering were handing the lock back and forth through kernel events.
+
+The pool constructor now sets the guest critical section's spin count to
+256. This gives a thread a brief chance to acquire the lock when the other
+thread is about to release it. The original blocking wait still runs if it
+remains busy. Other locks and the 30 FPS limiter are unchanged.
+
+To repeat the check, build with `SKATE1_PLAYTEST=ON`. Supply a disposable
+save with a skater in the first saved slot and a prepared cache for the
+chosen backend. Run one instance at a time. The test opens the saved skater,
+chooses Downtown Freeskate and sends three pushes.
+
+```sh
+python tools/downtown.py --backend d3d12 --seed-run work/save --seed-cache work/seed
+python tools/downtown.py --backend vulkan --seed-run work/save --seed-cache work/seed
+```
+
+The 118-second run writes `downtown.json` alongside the smoke report.
+Use `python tools/downtown.py --check PATH` to recheck a completed run.
+The test requires the Downtown audio file probe and player-one Freeskate
+presence between 66 and 110 seconds. The two messages can arrive in
+either order. The check also requires continuous swap reports and fails
+on any guest interval of at least 50 ms logged in that period. The reported
+maximum includes the entire five-second windows at both edges, so it can
+also include a nearby interval outside the gate.
+
+On the Windows RTX 4070 with the prepared cache, the original D3D12
+log failed this check with one 77.60 ms interval at 70.713 seconds.
+The same save and route passed on both backends after the change.
+
+| Windows test | Maximum across covering windows | Intervals at least 50 ms in the gate | Skater selection maximum |
+|---|---:|---:|---:|
+| D3D12 | 34.08 ms | 0 | 33.50 ms |
+| D3D12 repeat | 33.95 ms | 0 | 33.55 ms |
+| Vulkan | 34.40 ms | 0 | 33.63 ms |
+
+All three runs averaged 30 guest swaps per second after startup and had
+no inserted audio silence. The two D3D12 runs still had one interval over
+50 ms each during startup, before the Downtown check.
+
+The Linux x86-64 playtest reached Downtown Freeskate with the same
+allocator change. The WSL2 software renderer required a longer run, with
+player-one Freeskate at 132 seconds. A guest frame showed the skater in
+Downtown. This was a navigation check under concurrent build load. The
+50 ms hardware timing gate still needs an Ally run.
+
 ## Native Linux handheld build
 
 With the patched SDK, code generation and extracted game in place, run

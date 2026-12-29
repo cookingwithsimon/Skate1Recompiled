@@ -171,6 +171,18 @@ void RecordSwap(SwapClock::time_point now, SwapClock::duration last_swap,
 void Skate1PlaytestFrame();
 #endif
 
+// The small-block pool shares one critical section between loading and
+// rendering. During city setup the short alloc/free calls can otherwise
+// hand off a kernel event for every block. Use the guest's smallest
+// nonzero spin budget before its normal blocking wait.
+REX_HOOK_RAW(sub_82BA4100) {
+  const uint32_t pool = ctx.r3.u32;
+  __imp__sub_82BA4100(ctx, base);
+  constexpr uint32_t kPoolLock = 168;
+  constexpr uint32_t kSpinByteOffset = 1;  // X_DISPATCH_HEADER.absolute
+  REX_STORE_U8(pool + kPoolLock + kSpinByteOffset, 1);  // 256 attempts
+}
+
 // The presence worker sets context 0x8001 to 0 when player one opens
 // skater selection. Repeated Start presses during loading don't count.
 REX_HOOK_RAW(sub_82DF7DE8) {
