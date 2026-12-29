@@ -22,6 +22,24 @@ Edit `skate1.toml` beside the executable with the game closed. The
 | Adjust controls | Set `left_stick_deadzone_percentage` or `right_stick_deadzone_percentage` to a fraction such as 0.12. Set `hid_rumble_enabled = false` to disable vibration. |
 | Collect diagnostics | Set `audio_stats = true` and `skate1_frame_stats = true`. Record the backend, device, scale, location and steps. Check logs for private paths before sharing. |
 
+## Sidekick name entry
+
+Use a fresh portable run with `audio_stats = true`. For a silent test build
+with `REXGLUE_BUILD_TESTS=ON` to include SDL's dummy audio driver, then set
+`SDL_AUDIO_DRIVER=dummy` in the test process environment. Leave `audio_mute`
+off so the counters measure the game mix.
+
+1. From Skater Select choose Create Skater. Move down twice and right once
+   from 1, then press A to enter S.
+2. Leave the pad untouched for two complete five-second audio windows.
+3. Move right and select D, then press X to remove it. Check that the field
+   returns to S. Wait another two complete windows.
+
+On Windows D3D12, the original build produced continuous audio while idle.
+After mapping disconnected chatpad polls to an empty queue, all four idle
+windows had zero active chunks and zero inserted silence. Selecting D and
+deleting it produced 53 and 34 active chunks in their respective windows.
+
 ## Loading and portable shader storage
 
 At 30 FPS the render thread now does part of its wait before it takes the

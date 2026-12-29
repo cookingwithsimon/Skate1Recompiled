@@ -71,6 +71,7 @@ set(SKATE1_SOURCES
     src/scene_tiling.cpp
     src/skate1_camera.cpp
     src/skate1_intro_fx.cpp
+    src/skate1_name_entry.cpp
     src/skate1_photo_readback.cpp
     src/skate1_present_interval.cpp
     src/skate1_ultrawide.cpp
