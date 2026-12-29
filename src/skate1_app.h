@@ -9,6 +9,9 @@
 
 #include "skate1_ultrawide.h"
 #include "skate1_photo_readback.h"
+#ifdef SKATE1_NATIVE_GPU
+#include "native_gpu.h"
+#endif
 
 // skate1_present_interval.cpp
 void Skate1InitializePresentInterval();
@@ -30,11 +33,15 @@ class Skate1App : public rex::ReXApp {
   // void OnPostInitLogging() override {}
   // void OnPreSetup(rex::RuntimeConfig& config) override {}
   // void OnLoadXexImage(std::string& xex_image) override {}
-  // void OnCreateDialogs(rex::ui::ImGuiDrawer* drawer) override {}
+  void OnKeyDown(rex::ui::KeyEvent& event) override;
+  std::string GetWindowTitle() const override {
+    return ReXApp::GetWindowTitle() + "   |   F1 Settings";
+  }
   // Portable layout: a relative (or missing) game_data_root resolves next to
   // the exe instead of the working directory, and a portable.txt beside the
   // exe keeps saves and caches in the exe folder too.
   void OnConfigurePaths(rex::PathConfig& paths) override {
+    settings_path_ = paths.config_path;
     const auto exe_dir = rex::filesystem::GetExecutableFolder();
     if (paths.game_data_root.empty()) paths.game_data_root = exe_dir / "game";
     if (paths.game_data_root.is_relative())
@@ -49,13 +56,23 @@ class Skate1App : public rex::ReXApp {
 
   // XEX is loaded and mapped; the guest has not started yet.
   void OnPostSetup() override {
+#ifdef SKATE1_NATIVE_GPU
+    StartNativeGpu(runtime());
+#endif
     Skate1UltrawideApplyGuestPatches();
     Skate1InitializePresentInterval();
     Skate1InitializePhotoReadback();
 #ifdef SKATE1_PLAYTEST
     Skate1StartPlaytest(runtime());
 #endif
+    SetupDisplayMenu();
   }
 
-  void OnShutdown() override { Skate1ShutdownPhotoReadback(); }
+  void OnShutdown() override;
+
+ private:
+  void SetupDisplayMenu();
+  void ShowDisplayMenu();
+  std::filesystem::path settings_path_;
+  std::unique_ptr<rex::ui::ImGuiDialog> display_menu_;
 };

@@ -4,7 +4,7 @@ game_data_root = 'game'
 log_level = 'info'
 mnk_mode = true
 show_fps_counter = false
-# Skate has no quit option: Escape or RB+Start opens a "Quit the game?" dialog.
+# F1 opens Settings. Enable Escape to quit and RB+Start for the settings and quit menu.
 quit_dialog = true
 keybind_a = 'Space'
 keybind_b = 'Control'

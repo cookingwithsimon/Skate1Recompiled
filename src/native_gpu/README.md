@@ -1,0 +1,50 @@
+# Native Vulkan renderer (experimental)
+
+This optional build integrates [Kurtisone's Skate1Native 0.3.6](https://github.com/Kurtisone/Skate1Native/tree/1a2437b68b86e5b7e9830c61e5b642192d02783a)
+on Windows x64 and Linux x64. See its [third-party credits](https://github.com/Kurtisone/Skate1Native/blob/1a2437b68b86e5b7e9830c61e5b642192d02783a/THIRD_PARTY.md)
+for Plume, XenosRecomp and the other components. The two small patches
+apply to build-local copies of that version. The external source stays intact.
+
+## Build
+
+1. Follow the normal project build instructions through code generation.
+2. In a separate folder clone `https://github.com/Kurtisone/Skate1Native.git`
+   at commit `1a2437b68b86e5b7e9830c61e5b642192d02783a`.
+   Follow its Linux build instructions to generate `out/native/shader_cache.cpp`
+   from your own copy of the game. For Windows, the Linux or WSL generated
+   cache works. Keep both the cache and the resulting executables local.
+3. Pass the two paths as absolute paths. For example, in the Linux build
+   environment with the external checkout mounted at `/native` run
+
+   ```sh
+   cmake --preset linux-amd64-release -DSKATE1_NATIVE_GPU=ON -DSKATE1_NATIVE_SOURCE=/native -DSKATE1_SHADER_CACHE=/native/out/native/shader_cache.cpp
+   cmake --build --preset linux-amd64-release --target skate1
+   ```
+
+   On Windows use the `win-amd64-relwithdebinfo` preset with Windows paths.
+   Use the GPU plugin and runtime built alongside the executable. Reconfigure
+   with `-DSKATE1_NATIVE_GPU=OFF` to build without these dependencies.
+
+## Test
+
+Open Settings with F1 or RB + Start. Select 1280 x 720, turn anti-aliasing
+off and select **Graphics → Renderer → Native (beta)**. Apply and restart.
+The log should show the Plume device followed by `native_gpu: presenting native frames`.
+Select Xenos and restart to return to the standard renderer. If startup fails,
+set `native_gpu`, `native_gpu_render` and `native_gpu_present` to `false` in
+`skate1.toml` with the game closed.
+
+The title's D3D hooks record draws for the native Vulkan renderer. The SDK
+still handles presentation, guest command processing and fallback passes.
+On Windows the graphics API setting selects the SDK backend. Native draws
+use Vulkan even with the D3D12 presenter. The plugin exports the callback
+registration entry point. This integration currently targets 16:9 at 720p.
+Higher scales, ultrawide, replay photos and color matching need separate
+validation on the native path. Use Xenos for those features.
+
+For regression testing, run through the logos, select an existing skater and
+enter Downtown Freeskate. Stay in game for at least 1,000 frames. The original
+Windows integration failed around 512 frames because every upload buffer
+mapping incremented an 8-bit reference count. The upload patch balances
+mappings on initialization, overflow and frame submission. It also bypasses
+draw capture when the renderer is disabled.

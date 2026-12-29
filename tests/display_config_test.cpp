@@ -1,0 +1,54 @@
+#include <chrono>
+#include <iostream>
+
+#include "skate1_display_config.h"
+
+int main() {
+  using skate1::display::Save;
+  namespace fs = std::filesystem;
+  auto path =
+      fs::temp_directory_path() /
+      ("skate1-display-" +
+       std::to_string(
+           std::chrono::steady_clock::now().time_since_epoch().count()) +
+       ".toml");
+  struct Cleanup {
+    fs::path path;
+    ~Cleanup() {
+      std::error_code ec;
+      fs::remove(path, ec);
+    }
+  } cleanup{path};
+  const auto read = [&] {
+    std::ifstream file(path, std::ios::binary);
+    return std::string(std::istreambuf_iterator<char>(file), {});
+  };
+  try {
+    Save(path, {{"fullscreen", "true"}});
+    if (!toml::parse(read())["fullscreen"].value_or(false)) return 1;
+
+    const std::string prefix = "\xEF\xBB\xBF";
+    const std::string bindings = "[controller]\r\nname = 'Test #2'\r\n";
+    std::ofstream(path, std::ios::binary)
+        << prefix << "  fullscreen = true # keep\r\n"
+        << bindings;
+    Save(path, {{"fullscreen", "false"}, {"frame_rate_cap", "60"}});
+    if (read() != prefix +
+                      "frame_rate_cap = 60\r\n  fullscreen = false # keep\r\n" +
+                      bindings)
+      return 2;
+
+    const std::string invalid = "fullscreen = true\nbad = [\n";
+    std::ofstream(path, std::ios::binary) << invalid;
+    try {
+      Save(path, {{"fullscreen", "false"}});
+      return 3;
+    } catch (const toml::parse_error&) {
+      if (read() != invalid) return 4;
+    }
+  } catch (const std::exception& e) {
+    std::cerr << e.what() << '\n';
+    return 5;
+  }
+  return 0;
+}

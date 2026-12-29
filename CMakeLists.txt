@@ -70,6 +70,7 @@ set(SKATE1_SOURCES
     src/frame_cap.cpp
     src/scene_tiling.cpp
     src/skate1_camera.cpp
+    src/skate1_display.cpp
     src/skate1_intro_fx.cpp
     src/skate1_name_entry.cpp
     src/skate1_photo_readback.cpp
@@ -93,6 +94,10 @@ endif()
 # Since SDK 0.10 the Xenos GPU emulation is a runtime-loaded plugin; this stages
 # rexgpu-xenos next to the exe (the runtime config selects it via gpu_plugin).
 rexglue_setup_target(skate1 GPU_PLUGINS xenos)
+option(SKATE1_NATIVE_GPU "Build the experimental native Vulkan renderer" OFF)
+if(SKATE1_NATIVE_GPU)
+    include(src/native_gpu/renderer.cmake)
+endif()
 if(APPLE)
     skate1_macos_config(skate1)
 endif()
@@ -105,6 +110,9 @@ endif()
 
 if(TARGET unit_tests)
     enable_testing()
+    add_executable(display_config_test tests/display_config_test.cpp)
+    target_include_directories(display_config_test PRIVATE src "${REXSDK_DIR}/thirdparty/tomlplusplus/include")
+    add_test(NAME skate1.display_config COMMAND display_config_test)
     add_executable(photo_readback_test tests/photo_readback_test.cpp)
     add_executable(photo_hooks_test tests/photo_hooks_test.cpp)
     add_dependencies(photo_hooks_test skate1_codegen)

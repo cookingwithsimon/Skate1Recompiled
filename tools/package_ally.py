@@ -27,7 +27,7 @@ Extract the entire folder onto a writable Linux filesystem. Put your
 extracted game folder next to run.sh. Check that it contains default.xex
 and the data directory. Launch ./run.sh in desktop mode or add run.sh
 to Steam as a non-Steam game. Leave the compatibility tool (Proton) off.
-Use the gamepad layout. RB + Start opens the quit dialog.
+Use the gamepad layout. RB + Start opens Settings. Press Y to quit and A to confirm.
 
 The preset uses fullscreen, 1x, single-pass rendering, stereo and a 30 FPS
 cap. Single-pass rendering disables scene MSAA. Settings are in skate1.toml.

@@ -26,6 +26,10 @@
 
 #include "generated/default/skate1_init.h"
 #include "skate1_pacing.h"
+#ifdef SKATE1_NATIVE_GPU
+#include "frame_capture.h"
+#include "live_renderer.h"
+#endif
 
 REXCVAR_DEFINE_INT32(frame_rate_cap, 0, "Skate1",
                      "Maximum frames per second (0 = uncapped; Skate ran at 30 on the Xbox 360)")
@@ -215,6 +219,10 @@ REX_HOOK_RAW(sub_82CCBE98) {
   if (stats) RecordSwap(SwapClock::now(), last_swap, limiter.waited);
   limiter.waited = {};
   const auto before_swap = stats ? SwapClock::now() : SwapClock::time_point{};
+#ifdef SKATE1_NATIVE_GPU
+  FrameCaptureOnSwap(ctx, base);
+  LiveRendererOnSwap(base);
+#endif
   __imp__sub_82CCBE98(ctx, base);
   if (stats) last_swap = SwapClock::now() - before_swap;
 }

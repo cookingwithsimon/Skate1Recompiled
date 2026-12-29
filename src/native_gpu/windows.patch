@@ -1,0 +1,84 @@
+diff --git a/orig/frame_capture.cpp b/win/frame_capture.cpp
+index 8f93942..861c7f0 100644
+--- a/orig/frame_capture.cpp
++++ b/win/frame_capture.cpp
+@@ -27,7 +27,7 @@
+ #include <string>
+ #include <vector>
+ 
+-#include <unistd.h>
++#include <io.h>
+ 
+ #include <rex/cvar.h>
+ #include <rex/hook.h>
+@@ -152,7 +152,7 @@ void WritePhysical(const std::string& path) {
+     }
+   }
+   std::fflush(f);
+-  if (ftruncate(fileno(f), kPhysicalSize)) {
++  if (_chsize_s(_fileno(f), kPhysicalSize)) {
+     REXLOG_WARN("native_gpu: cannot size {}", path);
+   }
+   std::fclose(f);
+diff --git a/orig/live_renderer.cpp b/win/live_renderer.cpp
+index cfd7c6c..e6ec22f 100644
+--- a/orig/live_renderer.cpp
++++ b/win/live_renderer.cpp
+@@ -1,5 +1,5 @@
+-#include <sys/mman.h>
+-#include <unistd.h>
++#include <windows.h>
++#include <io.h>
+ // skate1 - native D3D layer: live rendering (see docs/native_d3d.md)
+ //
+ // native_gpu_render feeds the game's draws, clears, resolves and tiling
+@@ -30,8 +30,7 @@
+ #include <string>
+ #include <vector>
+ 
+-#include <dlfcn.h>
+-#include <link.h>
++
+ 
+ #include <rex/cvar.h>
+ #include <rex/graphics/native_guest_renderer.h>
+@@ -176,20 +175,11 @@ bool (*g_get_gamma_ramp)(uint32_t*) = nullptr;
+ bool RegisterPresenter() {
+   using SetRenderer = void (*)(rex::graphics::NativeGuestOutputRenderer, void*);
+   SetRenderer set = nullptr;
+-  dl_iterate_phdr(
+-      [](dl_phdr_info* info, size_t, void* data) {
+-        if (!info->dlpi_name || !std::strstr(info->dlpi_name, "rexgpu")) return 0;
+-        if (void* handle = dlopen(info->dlpi_name, RTLD_LAZY | RTLD_NOLOAD)) {
+-          *static_cast<SetRenderer*>(data) =
+-              reinterpret_cast<SetRenderer>(dlsym(handle, "rex_gpu_set_native_guest_output_renderer"));
+-          g_set_output_size =
+-              reinterpret_cast<void (*)(uint32_t, uint32_t)>(dlsym(handle, "rex_gpu_set_native_guest_output_size"));
+-          g_get_gamma_ramp = reinterpret_cast<bool (*)(uint32_t*)>(dlsym(handle, "rex_gpu_get_native_gamma_ramp"));
+-          dlclose(handle);
+-        }
+-        return *static_cast<SetRenderer*>(data) ? 1 : 0;
+-      },
+-      &set);
++  // The runtime loads the plugin before the guest calls Swap.
++  if (HMODULE module = GetModuleHandleW(SKATE1_GPU_MODULE)) {
++    set = reinterpret_cast<SetRenderer>(
++        GetProcAddress(module, "rex_gpu_set_native_guest_output_renderer"));
++  }
+   if (!set) {
+     REXLOG_ERROR("native_gpu: the GPU plugin has no native guest output entry point");
+     return false;
+@@ -668,9 +658,10 @@ void ApplyGameAspect(uint8_t* base) {
+   const int32_t aspect = REXCVAR_GET(native_gpu_aspect);
+   if (aspect == applied) return;
+   static const bool writable = [base] {
+-    const uintptr_t page = uintptr_t(sysconf(_SC_PAGESIZE));
+-    const uintptr_t start = reinterpret_cast<uintptr_t>(base + kAspectConstant) & ~(page - 1);
+-    return mprotect(reinterpret_cast<void*>(start), page, PROT_READ | PROT_WRITE) == 0;
++    DWORD old_protection;
++    return VirtualProtect(base + kAspectConstant,
++                          kProjectionAspect - kAspectConstant + sizeof(double),
++                          PAGE_READWRITE, &old_protection) != 0;
+   }();
+   if (!writable) return;
+   const float value = float(aspect) / 9.0f;

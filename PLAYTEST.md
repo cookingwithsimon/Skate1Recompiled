@@ -214,7 +214,7 @@ Omit the seed option to package without shaders. The archive in `out` has
 the runtime, Vulkan plugin, settings and launcher. Extract it on a writable
 Linux filesystem. Place your extracted `game` directory beside `run.sh`.
 Launch `./run.sh` or add it to Steam with Proton disabled. Use a gamepad
-layout. RB + Start opens the quit dialog. The preset uses fullscreen,
+layout. RB + Start opens Settings. Y opens quit confirmation. The preset uses fullscreen,
 1x single-pass rendering, 30 FPS, stereo, SDL input and startup logo skips.
 
 ## Earlier frame pacing tests on 29 December 2026

@@ -1,0 +1,42 @@
+diff --git a/orig/renderer.cpp b/win/renderer.cpp
+index 974233a..a706e23 100644
+--- a/orig/renderer.cpp
++++ b/win/renderer.cpp
+@@ -336,4 +336,5 @@ bool Renderer::Initialize(RenderDevice* device, const uint8_t* physical,
+   texture_3d_set_->setTexture(0, null_3d_.get(), RenderTextureLayout::SHADER_READ);
+   texture_cube_set_->setTexture(0, null_cube_.get(), RenderTextureLayout::SHADER_READ, null_cube_view_.get());
++  upload_->unmap();
+   commands_->end();
+   const RenderCommandList* lists[] = {commands_};
+@@ -346,5 +347,5 @@ bool Renderer::Initialize(RenderDevice* device, const uint8_t* physical,
+ void Renderer::UseUploadBuffer(RenderBuffer* buffer, uint64_t size) {
+   upload_ = buffer;
+-  upload_memory_ = static_cast<uint8_t*>(buffer->map());  // persistently mapped
++  upload_memory_ = static_cast<uint8_t*>(buffer->map());  // mapped until the batch ends or overflows
+   upload_address_ = buffer->getDeviceAddress();
+   upload_size_ = size;
+@@ -395,4 +396,5 @@ uint64_t Renderer::Allocate(const void* data, uint64_t size, uint64_t alignment)
+     auto overflow = device_->createBuffer(RenderBufferDesc::UploadBuffer(
+         overflowSize, RenderBufferFlag::CONSTANT | RenderBufferFlag::VERTEX | RenderBufferFlag::INDEX));
++    upload_->unmap();
+     UseUploadBuffer(overflow.get(), overflowSize);
+     retired_buffers_.push_back(std::move(overflow));
+@@ -549,4 +551,5 @@ void Renderer::EndFrame(uint32_t present_address) {
+     frame.present_ready = true;
+   }
++  upload_->unmap();
+   commands_->end();
+   const RenderCommandList* lists[] = {commands_};
+diff --git a/orig/frame_capture.cpp b/win/frame_capture.cpp
+index 8f93942..9a4129b 100644
+--- a/orig/frame_capture.cpp
++++ b/win/frame_capture.cpp
+@@ -211,4 +211,8 @@ namespace {
+ void Capture(uint32_t function, PPCContext& ctx, uint8_t* base,
+              void (*original)(PPCContext&, uint8_t*)) {
++  if (!g_memory) {
++    original(ctx, base);
++    return;
++  }
+   const PPCContext before = ctx;
+   const int32_t cut = REXCVAR_GET(native_gpu_capture_cut_event);

@@ -53,6 +53,58 @@ saves in a `userdata` folder there.
 Set `skate1_skip_intro_logos = true` to skip both startup logos. The attract
 movie and story videos still play.
 
+### In-game settings
+
+Press **F1** or **RB + Start** to open Settings. Use the mouse or arrow keys
+to change a row. **Tab** switches between Display and Graphics. On a controller
+use the D-pad or left stick and switch tabs with either bumper.
+
+- **Enter / A** applies and saves changes to the active `skate1.toml`.
+- **Esc / B** closes the menu and discards unapplied changes.
+- **Q / Y** opens quit confirmation. Outside Settings, Esc keeps its usual quit action.
+
+Display includes fullscreen, render resolution, frame limit, VSync, FPS counter
+and, on Windows, graphics API. Graphics includes MSAA, texture filtering,
+bloom, fisheye and field of view. A star marks edits. Restart when prompted.
+The overlay captures game controls. The simulation continues underneath,
+so open the game's pause screen first if needed.
+
+Builds with the [experimental native renderer](src/native_gpu/README.md)
+also have a Renderer row in Graphics. Leave **Xenos** selected for higher
+resolutions. To try **Native (beta)**, set 1280 x 720 and turn MSAA off,
+apply the changes and restart.
+
+### Higher resolutions
+
+The default is the original 1280x720. Use Display in Settings or, with the game
+closed, point this tool at the `skate1.toml` beside `skate1.exe` (Python 3.11+):
+
+```bat
+python tools\resolution.py 1440p path\to\skate1.toml
+python tools\resolution.py 4k path\to\skate1.toml
+python tools\resolution.py 720p path\to\skate1.toml
+```
+
+| Preset | Render scale | Default display |
+|---|---|---|
+| `720p` | 1x, 1280x720 | 1280x720 window |
+| `1440p` | 2x, 2560x1440 | borderless fullscreen |
+| `4k` | 3x, 3840x2160 | borderless fullscreen |
+
+The game's frame is fixed at 720p, so only whole multiples are available. On a
+1080p screen, `1440p` is scaled down to fit. Fullscreen uses the desktop
+resolution, and a preset above it gives smoother edges at a higher GPU cost.
+
+Add `--display window` for a 1280x720 window, `--display 1920x1080` for another
+window size or `--display keep` to change only the render scale. Window sizes are
+multiplied by the Windows display scale and are also reported to the game as its
+video mode, so fullscreen is the safer choice. `--dry-run` shows the changes
+without saving. The tool leaves saves and other settings alone.
+
+The SDK's `resolution` setting changes the reported video mode and window, not
+the render scale. D3D12 pipeline caches are separate for each scale, so expect
+some stutter the first time you use one. Scaling on Vulkan is experimental.
+
 To use an SDK checkout elsewhere, apply the same patch there before configuring
 with `-DREXSDK_DIR=<path>`.
 
