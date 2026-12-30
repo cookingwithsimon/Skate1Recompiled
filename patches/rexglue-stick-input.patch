@@ -1,0 +1,170 @@
+diff --git b/include/rex/input/stick_input.h b/include/rex/input/stick_input.h
+new file mode 100644
+index 0000000..5068a70
+--- /dev/null
++++ b/include/rex/input/stick_input.h
+@@ -0,0 +1,59 @@
++#pragma once
++
++#include <cstdint>
++#include <rex/input/state_merge.h>
++
++namespace rex::input {
++
++// A trick is a two-dimensional gesture. Never splice a mouse delta into
++// one axis of a physical stick. At rest, allow mouse / keyboard control.
++class RightStickSource {
++ public:
++  void Observe(const X_INPUT_GAMEPAD& pad, bool synthetic) {
++    const int64_t x = pad.thumb_rx, y = pad.thumb_ry;
++    const auto length = x * x + y * y;
++    const bool active_pad = !synthetic && length >= kThumbDeadzone * kThumbDeadzone;
++    if (active_pad < physical_ || (active_pad == physical_ && length <= length_)) return;
++    physical_ = active_pad;
++    length_ = length;
++    x_ = static_cast<int16_t>(x);
++    y_ = static_cast<int16_t>(y);
++  }
++
++  void Apply(X_INPUT_GAMEPAD& pad) const {
++    pad.thumb_rx = x_;
++    pad.thumb_ry = y_;
++  }
++
++ private:
++  int64_t length_ = 0;
++  int16_t x_ = 0, y_ = 0;
++  bool physical_ = false;
++};
++
++// XInput may fail a poll during vibration or a wireless hiccup. Bridge at
++// most two 60 Hz ticks, only on failed reads. A real neutral report always
++// wins. Never extend the deadline with a recovered sample.
++class RecentStick {
++ public:
++  void Record(uint64_t now, const X_INPUT_STATE& state) {
++    time_ = now;
++    last_ = state;
++    valid_ = true;
++  }
++
++  bool Recent(uint64_t now) const { return valid_ && now - time_ <= 34; }
++
++  bool Recover(uint64_t now, X_INPUT_STATE& state) const {
++    if (!Recent(now)) return false;
++    state = last_;
++    return true;
++  }
++
++ private:
++  uint64_t time_ = 0;
++  X_INPUT_STATE last_{};
++  bool valid_ = false;
++};
++
++}  // namespace rex::input
+diff --git a/include/rex/input/xinput/xinput_input_driver.h b/include/rex/input/xinput/xinput_input_driver.h
+index d03a3d6..c42d6db 100644
+--- a/include/rex/input/xinput/xinput_input_driver.h
++++ b/include/rex/input/xinput/xinput_input_driver.h
+@@ -18,4 +18,5 @@
+ 
+ #include <rex/input/input_driver.h>
++#include <rex/input/stick_input.h>
+ 
+ namespace rex::input::xinput {
+@@ -37,4 +38,6 @@ class XinputInputDriver final : public InputDriver {
+ 
+  private:
++  std::mutex state_mutex_;
++  std::array<RecentStick, 4> recent_;
+   void* module_;
+   void* XInputGetCapabilities_;
+diff --git a/src/input/input_system.cpp b/src/input/input_system.cpp
+index 37d1173..4ebaee0 100644
+--- a/src/input/input_system.cpp
++++ b/src/input/input_system.cpp
+@@ -27,4 +27,5 @@
+ #include <rex/input/sdl/sdl_input_driver.h>
+ #include <rex/input/state_merge.h>
++#include <rex/input/stick_input.h>
+ #include <rex/input/xinput/xinput_input_driver.h>
+ #include <rex/logging.h>
+@@ -369,4 +370,5 @@ X_RESULT InputSystem::ReadState(uint32_t user_index, X_INPUT_STATE* out_state) {
+ 
+   X_INPUT_STATE merged = {};
++  RightStickSource right_stick;
+   bool any = false;
+   for (DeviceId id : ids) {
+@@ -380,4 +382,5 @@ X_RESULT InputSystem::ReadState(uint32_t user_index, X_INPUT_STATE* out_state) {
+     }
+     active_devices_.Observe(user_index, id, state.gamepad);
++    right_stick.Observe(state.gamepad, DeviceInfoFor(id)->synthetic);
+     if (!any) {
+       merged = state;
+@@ -385,4 +388,5 @@ X_RESULT InputSystem::ReadState(uint32_t user_index, X_INPUT_STATE* out_state) {
+     } else {
+       MergeInto(merged, state);
++      right_stick.Apply(merged.gamepad);
+     }
+   }
+diff --git a/src/input/xinput/xinput_input_driver.cpp b/src/input/xinput/xinput_input_driver.cpp
+index d2db875..3694a1b 100644
+--- a/src/input/xinput/xinput_input_driver.cpp
++++ b/src/input/xinput/xinput_input_driver.cpp
+@@ -128,4 +128,5 @@ X_STATUS XinputInputDriver::Setup() {
+ 
+ void XinputInputDriver::EnumerateDevices(std::vector<DeviceInfo>& out) {
++  std::lock_guard lock(state_mutex_);
+   auto xigc = (decltype(&XInputGetCapabilities))XInputGetCapabilities_;
+   if (!xigc) {
+@@ -137,5 +138,8 @@ void XinputInputDriver::EnumerateDevices(std::vector<DeviceInfo>& out) {
+     }
+     XINPUT_CAPABILITIES native_caps;
+-    DWORD result = xigc(slot, 0, &native_caps);
++    // A successful state read already confirms the slot. Never let an
++    // unrelated capability or rumble error start the empty-slot backoff.
++    DWORD result = recent_[slot].Recent(rex::chrono::Clock::QueryHostUptimeMillis())
++                       ? ERROR_SUCCESS : xigc(slot, 0, &native_caps);
+     if (result) {
+       if (result == ERROR_DEVICE_NOT_CONNECTED) {
+@@ -166,7 +170,4 @@ X_RESULT XinputInputDriver::GetDeviceCapabilities(DeviceId id, uint32_t flags,
+   DWORD result = xigc(user_index, flags & ~X_INPUT_DEVTYPE::XINPUT_DEVTYPE_KEYBOARD, &native_caps);
+   if (result) {
+-    if (result == ERROR_DEVICE_NOT_CONNECTED) {
+-      set_skip(user_index);
+-    }
+     return result;
+   }
+@@ -189,4 +190,5 @@ X_RESULT XinputInputDriver::GetDeviceCapabilities(DeviceId id, uint32_t flags,
+ 
+ X_RESULT XinputInputDriver::GetDeviceState(DeviceId id, X_INPUT_STATE* out_state) {
++  std::lock_guard lock(state_mutex_);
+   uint32_t user_index = 0;
+   if (!SlotForDevice(id, &user_index)) {
+@@ -210,5 +212,7 @@ X_RESULT XinputInputDriver::GetDeviceState(DeviceId id, X_INPUT_STATE* out_state
+ 
+   DWORD result = xigs(user_index, &native_state.state);
++  const auto now = rex::chrono::Clock::QueryHostUptimeMillis();
+   if (result) {
++    if (recent_[user_index].Recover(now, *out_state)) return X_ERROR_SUCCESS;
+     if (result == ERROR_DEVICE_NOT_CONNECTED) {
+       set_skip(user_index);
+@@ -225,4 +229,5 @@ X_RESULT XinputInputDriver::GetDeviceState(DeviceId id, X_INPUT_STATE* out_state
+   out_state->gamepad.thumb_rx = native_state.state.Gamepad.sThumbRX;
+   out_state->gamepad.thumb_ry = native_state.state.Gamepad.sThumbRY;
++  recent_[user_index].Record(now, *out_state);
+ 
+   return result;
+@@ -242,10 +247,6 @@ X_RESULT XinputInputDriver::SetDeviceVibration(DeviceId id, X_INPUT_VIBRATION* v
+   native_vibration.wRightMotorSpeed = vibration->right_motor_speed;
+   auto xiss = (decltype(&XInputSetState))XInputSetState_;
+-  DWORD result = xiss(user_index, &native_vibration);
+-  if (result == ERROR_DEVICE_NOT_CONNECTED) {
+-    set_skip(user_index);
+-  }
+-  return result;
++  return xiss(user_index, &native_vibration);
+ }
+ 
+ X_RESULT XinputInputDriver::GetDeviceKeystroke(DeviceId id, uint32_t flags,

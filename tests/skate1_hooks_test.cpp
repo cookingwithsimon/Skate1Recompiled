@@ -3,6 +3,7 @@
 #include <bit>
 #include <cmath>
 #include <rex/cvar.h>
+#include <rex/input/stick_input.h>
 #include <rex/ppc.h>
 #include "skate1_pacing.h"
 #include "skate1_ultrawide.h"
@@ -15,6 +16,53 @@ REXCVAR_DECLARE(double, skate1_aspect_ratio);
 bool Skate1SkipIntroLogoHook(PPCRegister&);
 void Skate1PostFxFlagsHook(PPCRegister&);
 void Skate1UltrawideHudOrthoHook(PPCRegister&, PPCRegister&);
+
+TEST_CASE("Right stick gestures keep both axes from the same source", "[skate1]") {
+  using namespace rex::input;
+  X_INPUT_GAMEPAD pad{}, mouse{}, result{};
+  mouse.thumb_rx = 32767;
+  mouse.thumb_ry = 32767;
+  for (bool mouse_first : {false, true}) {
+    for (auto y : {-32768, -19000, 18000, 32767}) {
+      RightStickSource stick;
+      pad.thumb_rx = -49;
+      pad.thumb_ry = int16_t(y);
+      if (mouse_first) stick.Observe(mouse, true);
+      stick.Observe(pad, false);
+      if (!mouse_first) stick.Observe(mouse, true);
+      stick.Apply(result);
+      CHECK(int16_t(result.thumb_rx) == -49);
+      CHECK(int16_t(result.thumb_ry) == y);
+    }
+  }
+  RightStickSource released;
+  pad.thumb_ry = -645;
+  released.Observe(pad, false);
+  released.Observe(mouse, true);
+  released.Apply(result);
+  CHECK(int16_t(result.thumb_rx) == 32767);
+  CHECK(int16_t(result.thumb_ry) == 32767);
+}
+
+TEST_CASE("A missing XInput report cannot extend a hold past a real release", "[skate1]") {
+  using namespace rex::input;
+  RecentStick slot;
+  X_INPUT_STATE pad{}, result{};
+  CHECK_FALSE(slot.Recover(0, result));
+  pad.gamepad.thumb_ry = -32768;
+  slot.Record(100, pad);
+  CHECK(slot.Recover(117, result));
+  CHECK(int16_t(result.gamepad.thumb_ry) == -32768);
+  CHECK(slot.Recover(134, result));
+  CHECK_FALSE(slot.Recover(135, result));
+  pad.gamepad.thumb_ry = 32767;
+  slot.Record(140, pad);
+  CHECK(slot.Recover(141, result));
+  CHECK(int16_t(result.gamepad.thumb_ry) == 32767);
+  slot.Record(142, {});
+  CHECK(slot.Recover(143, result));
+  CHECK(int16_t(result.gamepad.thumb_ry) == 0);
+}
 
 TEST_CASE("Menu pacing keeps gameplay and lower caps intact", "[skate1]") {
   using skate1::EffectiveFrameCap;

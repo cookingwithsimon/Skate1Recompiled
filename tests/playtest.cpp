@@ -2,6 +2,7 @@
 // delivered directly to the guest. No desktop input or desktop screenshots.
 #include <algorithm>
 #include <atomic>
+#include <bit>
 #include <chrono>
 #include <filesystem>
 #include <fstream>
@@ -18,6 +19,8 @@ using namespace rex::input;
 namespace fs = std::filesystem;
 using Clock = std::chrono::steady_clock;
 std::atomic<uint16_t> buttons{0};
+std::atomic<Clock::duration::rep> stick_start{0};
+thread_local int stick_ms = -1;
 std::atomic<bool> request_cover{false};
 std::atomic<bool> awaiting_cover{false};
 fs::path root;
@@ -37,6 +40,14 @@ class TestPad final : public InputDriver {
   X_RESULT GetDeviceState(DeviceId, X_INPUT_STATE* out) override {
     *out = {};
     out->gamepad.buttons = buttons.load();
+    stick_ms = -1;
+    const auto start = Clock::duration(stick_start.load());
+    const auto elapsed = Clock::now().time_since_epoch() - start;
+    if (start.count() && elapsed < std::chrono::seconds(10)) {
+      stick_ms = int(std::chrono::duration_cast<std::chrono::milliseconds>(elapsed).count());
+      const int phase = stick_ms % 500;
+      out->gamepad.thumb_ry = stick_ms < 5000 || phase < 250 ? -32768 : phase < 330 ? 32767 : 0;
+    }
     return X_ERROR_SUCCESS;
   }
   X_RESULT GetDeviceCapabilities(DeviceId, uint32_t, X_INPUT_CAPABILITIES* out) override {
@@ -76,6 +87,10 @@ void Skate1PlaytestFrame() {
   if (!(request >> mask >> duration)) return;
   request.close();
   if (!fs::remove(command, ec)) return;
+  if (mask == 65537) {
+    stick_start.store(now.time_since_epoch().count());
+    return;
+  }
   if (mask == 65536) {
     request_cover.store(true);
     return;
@@ -99,6 +114,22 @@ void Skate1PlaytestFrame() {
   }
   ppm.close();
   if (ppm) fs::rename(root / "frame.tmp", root / "frame.ppm", ec);
+}
+
+// Check the guest's four right-stick channels after its deadzone conversion.
+REX_HOOK_RAW(sub_82BC3BF0) {
+  const auto output = ctx.r6.u32;
+  const auto axes = ctx.r5.u32;
+  const int ms = stick_ms;
+  stick_ms = -1;
+  __imp__sub_82BC3BF0(ctx, base);
+  if (ms < 0) return;
+  REXLOG_INFO("Stick test {} {} {} {:.3f} {:.3f} {:.3f} {:.3f}", ms,
+              int16_t(axes >> 16), int16_t(axes),
+              std::bit_cast<float>(REX_LOAD_U32(output + 80)),
+              std::bit_cast<float>(REX_LOAD_U32(output + 84)),
+              std::bit_cast<float>(REX_LOAD_U32(output + 88)),
+              std::bit_cast<float>(REX_LOAD_U32(output + 92)));
 }
 
 // Exercise the magazine path of the guest's photo request in a disposable
