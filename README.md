@@ -72,7 +72,14 @@ so open the game's pause screen first if needed.
 Builds with the [experimental native renderer](src/native_gpu/README.md)
 also have a Renderer row in Graphics. Leave **Xenos** selected for higher
 resolutions. To try **Native (beta)**, set 1280 x 720 and turn MSAA off,
-apply the changes and restart.
+apply the changes and restart. In Native mode the Graphics page offers
+edge smoothing (Off, Low or High) and a brightness adjustment. The
+default 100% uses the game's display gamma. Both settings apply live.
+
+The game uses its original 30 FPS cadence in the main, pause and backpack
+menus to reduce selection delay at higher frame rates. Your selected frame
+limit resumes when the skating camera updates again. A custom limit below
+30 FPS still takes precedence.
 
 ### Higher resolutions
 

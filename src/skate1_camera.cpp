@@ -12,6 +12,7 @@
 #include <rex/cvar.h>
 #include <rex/ppc.h>
 #include <rex/system/kernel_state.h>
+#include "skate1_pacing.h"
 
 REXCVAR_DEFINE_DOUBLE(skate1_field_of_view, 60.0, "Skate 1",
                       "Skating camera field of view in degrees (60 = original). "
@@ -115,6 +116,7 @@ double ScaledFov(double native_degrees, double ratio) {
 
 // 0x823ABC24 (sub_823ABBC8, after CameraState copy GameCamera -> view slot).
 void Skate1CameraViewSlotHook(PPCRegister& r29, PPCRegister& r30, PPCRegister& r31) {
+  skate1::RecordCameraUpdate();
   if (r30.u32 != 0) return;  // main view slot only (1..4 = extra replay views)
   const double ratio = FovRatio();
   const double height = HeightOffset();

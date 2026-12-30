@@ -38,6 +38,13 @@ int main() {
                       bindings)
       return 2;
 
+    Save(path, {{"native_aa", "0"}, {"native_brightness", "90"}});
+    const auto graphics = toml::parse(read());
+    if (graphics["native_aa"].value_or(-1) != 0 ||
+        graphics["native_brightness"].value_or(-1) != 90 ||
+        graphics["frame_rate_cap"].value_or(-1) != 60 ||
+        !read().ends_with(bindings)) return 6;
+
     const std::string invalid = "fullscreen = true\nbad = [\n";
     std::ofstream(path, std::ios::binary) << invalid;
     try {

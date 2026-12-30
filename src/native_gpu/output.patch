@@ -1,0 +1,30 @@
+diff --git a/orig/renderer.cpp b/win/renderer.cpp
+index 974233a..d2e9c59 100644
+--- a/orig/renderer.cpp
++++ b/win/renderer.cpp
+@@ -2,4 +2,9 @@
+ 
+ #include "renderer.h"
++#include "pack.h"
++#include <rex/cvar.h>
++
++REXCVAR_DECLARE(int32_t, native_aa);
++REXCVAR_DECLARE(int32_t, native_brightness);
+ 
+ #include <string_view>
+@@ -304,5 +309,5 @@ bool Renderer::Initialize(RenderDevice* device, const uint8_t* physical,
+   resolve_vs_ = device_->createShader(k_resolve_vs, sizeof(k_resolve_vs), "VSMain", RenderShaderFormat::SPIRV);
+   resolve_ps_ = device_->createShader(k_resolve_ps, sizeof(k_resolve_ps), "PSMain", RenderShaderFormat::SPIRV);
+-  pack_ps_ = device_->createShader(k_pack_ps, sizeof(k_pack_ps), "PSPack", RenderShaderFormat::SPIRV);
++  pack_ps_ = device_->createShader(kDisplayPack, sizeof(kDisplayPack), "PSPack", RenderShaderFormat::SPIRV);
+ 
+ 
+@@ -530,5 +535,7 @@ void Renderer::EndFrame(uint32_t present_address) {
+     main_layout_bound_ = false;
+     commands_->setPipeline(pipeline.get());
+-    ResolvePushConstants push{source.index, 0, 1.0f, 0, 0, gamma_index_};
++    ResolvePushConstants push{source.index, uint32_t(REXCVAR_GET(native_aa)),
++                              REXCVAR_GET(native_brightness) * 0.01f,
++                              int32_t(present_width_) - 1, int32_t(present_height_) - 1, gamma_index_};
+     commands_->setGraphicsPushConstants(0, &push);
+     RenderViewport viewport(0.0f, 0.0f, float(present_width_), float(present_height_));

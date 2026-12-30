@@ -2,12 +2,14 @@
 
 This optional build integrates [Kurtisone's Skate1Native 0.3.6](https://github.com/Kurtisone/Skate1Native/tree/1a2437b68b86e5b7e9830c61e5b642192d02783a)
 on Windows x64 and Linux x64. See its [third-party credits](https://github.com/Kurtisone/Skate1Native/blob/1a2437b68b86e5b7e9830c61e5b642192d02783a/THIRD_PARTY.md)
-for Plume, XenosRecomp and the other components. The two small patches
+for Plume, XenosRecomp and the other components. The compatibility patches
 apply to build-local copies of that version. The external source stays intact.
 
 ## Build
 
 1. Follow the normal project build instructions through code generation.
+   For an existing build, rerun `python tools/apply_sdk.py` to add the
+   display gamma hook and rebuild the GPU plugin along with the executable.
 2. In a separate folder clone `https://github.com/Kurtisone/Skate1Native.git`
    at commit `1a2437b68b86e5b7e9830c61e5b642192d02783a`.
    Follow its Linux build instructions to generate `out/native/shader_cache.cpp`
@@ -30,6 +32,16 @@ apply to build-local copies of that version. The external source stays intact.
 Open Settings with F1 or RB + Start. Select 1280 x 720, turn anti-aliasing
 off and select **Graphics → Renderer → Native (beta)**. Apply and restart.
 The log should show the Plume device followed by `native_gpu: presenting native frames`.
+After restart, Graphics shows native edge smoothing (Off, Low, High)
+and brightness (70–110%). Both apply immediately. The final Vulkan pass
+smooths corners before applying the game's display gamma table. At 100%,
+brightness adds no adjustment to that table. The pass also affects the HUD.
+Use Low or Off if you prefer sharper text.
+
+The compiled presentation shader is included. After editing `pack.hlsl`,
+run `python3 tools/pack_shader.py --dxc /path/to/dxc-linux` with a SPIR-V
+build of DXC and rebuild. No changes to the title shader cache are needed.
+
 Select Xenos and restart to return to the standard renderer. If startup fails,
 set `native_gpu`, `native_gpu_render` and `native_gpu_present` to `false` in
 `skate1.toml` with the game closed.

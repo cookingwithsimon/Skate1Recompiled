@@ -112,6 +112,10 @@ struct FrameLimiter {
   }
 
   void AtSwap(int32_t cap) {
+    if (!cap) {
+      deadline = {};
+      return;
+    }
     const auto period = std::chrono::duration_cast<SwapClock::duration>(
         std::chrono::duration<double>(1.0 / cap));
     WaitUntil(deadline);
@@ -121,6 +125,8 @@ struct FrameLimiter {
 thread_local FrameLimiter limiter;
 
 std::atomic<bool> selection_pending{false};
+std::atomic<uint32_t> player_presence{UINT32_MAX};
+std::atomic<SwapClock::duration::rep> camera_tick{0};
 
 void RecordSelection(double ms) {
   // Count the entire interval straddling the request, including time spent
@@ -187,14 +193,18 @@ REX_HOOK_RAW(sub_82BA4100) {
   REX_STORE_U8(pool + kPoolLock + kSpinByteOffset, 1);  // 256 attempts
 }
 
+void skate1::RecordCameraUpdate() {
+  camera_tick.store(SwapClock::now().time_since_epoch().count(), std::memory_order_relaxed);
+}
+
 // The presence worker sets context 0x8001 to 0 when player one opens
 // skater selection. Repeated Start presses during loading don't count.
 REX_HOOK_RAW(sub_82DF7DE8) {
-  if (ctx.r3.u32 == 0 && ctx.r4.u32 == 0x8001 && REXCVAR_GET(skate1_frame_stats)) {
+  if (ctx.r3.u32 == 0 && ctx.r4.u32 == 0x8001) {
     // The worker may resend the same presence after loading a save.
-    thread_local bool at_title = false;
-    if (at_title && ctx.r5.u32 == 0) selection_pending.store(true, std::memory_order_relaxed);
-    at_title = ctx.r5.u32 == 0xD;
+    const auto previous = player_presence.exchange(ctx.r5.u32, std::memory_order_relaxed);
+    if (previous == 0xD && ctx.r5.u32 == 0 && REXCVAR_GET(skate1_frame_stats))
+      selection_pending.store(true, std::memory_order_relaxed);
   }
   __imp__sub_82DF7DE8(ctx, base);
 }
@@ -213,8 +223,10 @@ REX_HOOK_RAW(sub_82CCBE98) {
   Skate1PlaytestFrame();
 #endif
   const bool stats = REXCVAR_GET(skate1_frame_stats);
-  const int32_t cap = REXCVAR_GET(frame_rate_cap);
-  if (cap > 0) limiter.AtSwap(cap);
+  const auto last_camera = SwapClock::duration(camera_tick.load(std::memory_order_relaxed));
+  limiter.AtSwap(skate1::EffectiveFrameCap(
+      REXCVAR_GET(frame_rate_cap), player_presence.load(std::memory_order_relaxed),
+      SwapClock::now().time_since_epoch() - last_camera));
   thread_local SwapClock::duration last_swap{};
   if (stats) RecordSwap(SwapClock::now(), last_swap, limiter.waited);
   limiter.waited = {};

@@ -16,6 +16,22 @@ bool Skate1SkipIntroLogoHook(PPCRegister&);
 void Skate1PostFxFlagsHook(PPCRegister&);
 void Skate1UltrawideHudOrthoHook(PPCRegister&, PPCRegister&);
 
+TEST_CASE("Menu pacing keeps gameplay and lower caps intact", "[skate1]") {
+  using skate1::EffectiveFrameCap;
+  using namespace std::chrono_literals;
+  for (auto presence : {0u, 3u, 5u}) {
+    CHECK(EffectiveFrameCap(0, presence, 100ms) == 30);
+    CHECK(EffectiveFrameCap(144, presence, 1s) == 30);
+    CHECK(EffectiveFrameCap(24, presence, 1s) == 24);
+    CHECK(EffectiveFrameCap(144, presence, 99ms) == 144);
+    CHECK(EffectiveFrameCap(0, presence, 0ms) == 0);
+  }
+  for (auto presence : {UINT32_MAX, 0xDu, 4u}) {
+    CHECK(EffectiveFrameCap(0, presence, 2s) == 0);
+    CHECK(EffectiveFrameCap(144, presence, 2s) == 144);
+  }
+}
+
 TEST_CASE("Skate1 frame cap keeps its cadence and recovers from late swaps", "[skate1]") {
   using namespace std::chrono_literals;
   using skate1::NextFrameDeadline;

@@ -14,6 +14,13 @@
 #include "skate1_app.h"
 #include "skate1_display_config.h"
 
+#ifdef SKATE1_NATIVE_GPU
+REXCVAR_DEFINE_INT32(native_aa, 2, "Skate1", "Native edge smoothing (0 off, 1 low, 2 high)")
+    .range(0, 2).lifecycle(rex::cvar::Lifecycle::kHotReload);
+REXCVAR_DEFINE_INT32(native_brightness, 100, "Skate1", "Native brightness after display gamma (%)")
+    .range(70, 110).lifecycle(rex::cvar::Lifecycle::kHotReload);
+#endif
+
 namespace {
 using namespace rex;
 using skate1::display::Changes;
@@ -115,7 +122,15 @@ class DisplayMenu final : public ui::ImGuiDialog {
       // The native presenter currently has a fixed 720p surface. Filtering
       // and MSAA in this menu only affect the original Xenos path.
       pages_[0].erase(pages_[0].begin() + 1);
-      pages_[1].erase(pages_[1].begin(), pages_[1].begin() + 2);
+      pages_[1][0] = {"native_aa", "Anti-aliasing",
+                      "Smooth jagged edges in the final image.",
+                      {{"0", "Off"}, {"1", "Low"}, {"2", "High"}}};
+      pages_[1][1] = {"native_brightness", "Brightness",
+                      "Adjust the image after the game's brightness setting. 100% is neutral.",
+                      {}};
+      for (int level = 70; level <= 110; level += 5)
+        pages_[1][1].choices.push_back(
+            {std::to_string(level), std::to_string(level) + "%"});
     }
 #endif
     toml::table config;
