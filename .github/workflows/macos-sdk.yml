@@ -47,16 +47,19 @@ jobs:
       - name: Build
         run: >
           cmake --build --preset macos-arm64-release --parallel
-          --target rexglue unit_tests photo_readback_test skate1_macos_smoke
+          --target rexglue unit_tests display_config_test photo_readback_test skate1_macos_smoke
 
       - name: Test integration and bundled runtime
         timeout-minutes: 5
         run: |
           sdk=third_party/rexglue-sdk/out/mac-arm64
           host=out/build/macos-arm64-release
-          "$sdk/unit_tests" '[skate1],[audio],[input],[bitstream]'
+          "$sdk/unit_tests" '[skate1],[audio],[input],[bitstream],[filesystem]'
+          "$host/display_config_test"
           "$host/photo_readback_test"
           grep -q "^gpu_plugin = 'xenos'" "$host/skate1.toml"
+          grep -q '^scene_msaa_off = true' "$host/skate1.toml"
+          grep -q '^vulkan_aa = 2' "$host/skate1.toml"
           if grep -q '^d3d12_' "$host/skate1.toml"; then exit 1; fi
           "$host/skate1_macos_smoke"
           # A tarball preserves the executable bit and keeps the runtime beside the tool.

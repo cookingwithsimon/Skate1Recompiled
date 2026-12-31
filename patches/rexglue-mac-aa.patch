@@ -1,0 +1,201 @@
+diff --git a/include/rex/graphics/vulkan/command_processor.h b/include/rex/graphics/vulkan/command_processor.h
+index c5e20db..43181ab 100644
+--- a/include/rex/graphics/vulkan/command_processor.h
++++ b/include/rex/graphics/vulkan/command_processor.h
+@@ -738,4 +738,7 @@ class VulkanCommandProcessor : public CommandProcessor {
+   VkPipeline swap_apply_gamma_256_entry_table_pipeline_ = VK_NULL_HANDLE;
+   VkPipeline swap_apply_gamma_pwl_pipeline_ = VK_NULL_HANDLE;
++  VkPipeline swap_edge_table_pipeline_ = VK_NULL_HANDLE;
++  VkPipeline swap_edge_pwl_pipeline_ = VK_NULL_HANDLE;
++  uint32_t swap_edge_quality_ = 0;
+   VkPipeline swap_apply_gamma_256_entry_table_rb_swap_pipeline_ = VK_NULL_HANDLE;
+   VkPipeline swap_apply_gamma_pwl_rb_swap_pipeline_ = VK_NULL_HANDLE;
+diff --git a/src/graphics/vulkan/command_processor.cpp b/src/graphics/vulkan/command_processor.cpp
+index a509359..bf51ea7 100644
+--- a/src/graphics/vulkan/command_processor.cpp
++++ b/src/graphics/vulkan/command_processor.cpp
+@@ -62,4 +62,9 @@
+ #include <rex/ui/vulkan/util.h>
+ 
++REXCVAR_DEFINE_INT32(vulkan_aa, REX_PLATFORM_MAC ? 2 : 0, "GPU/Vulkan",
++                     "Single-sample presentation edge smoothing (0 off, 1 low, 2 high)")
++    .range(0, 2)
++    .lifecycle(rex::cvar::Lifecycle::kHotReload);
++
+ // Legacy backend compatibility aliases for shared readback controls.
+ REXCVAR_DEFINE_BOOL(vulkan_readback_resolve, false, "GPU/Vulkan",
+@@ -569,4 +574,80 @@ void main() {
+ }
+ 
++// Same five-tap edge estimator as the native presentation shader. Fold it
++// into the existing graphics gamma pass, avoiding MSAA attachments, a second
++// fullscreen pass, and storage-image requirements on MoltenVK.
++struct SwapEdgeConstants {
++  uint32_t width, height, quality, swap_rb;
++};
++
++std::string GetSwapEdgePixelSource(bool pwl) {
++  std::string source = "#version 450\n#extension GL_EXT_samplerless_texture_functions : require\n";
++  if (pwl) source += "#define USE_PWL\n";
++  source += R"(
++layout(push_constant) uniform EdgeOptions {
++  uvec2 extent;
++  uint quality;
++  uint swap_rb;
++};
++#ifdef USE_PWL
++layout(set = 0, binding = 0) uniform utextureBuffer ramp;
++float ApplyPwl(uint value, uint channel) {
++  uvec2 entry = texelFetch(ramp, int((value >> 3u) * 3u + channel)).rg;
++  float raw = float(entry.x) + float((value & 7u) * entry.y) * 0.125;
++  return clamp(raw * 1.52737048e-05, 0.0, 1.0);
++}
++#else
++layout(set = 0, binding = 0) uniform textureBuffer ramp;
++#endif
++layout(set = 1, binding = 0) uniform texture2D frontbuffer;
++layout(location = 0) out vec4 color;
++
++vec3 ReadColor(ivec2 p) {
++  // Resolved swap textures may have padding beyond the active image.
++  p = clamp(p, ivec2(0), ivec2(extent) - ivec2(1));
++  vec3 rgb = clamp(texelFetch(frontbuffer, p, 0).rgb, 0.0, 1.0);
++  return swap_rb != 0u ? rgb.bgr : rgb;
++}
++
++float Luma(vec3 rgb) {
++  return dot(rgb, vec3(0.299, 0.587, 0.114));
++}
++
++vec3 SmoothCorner(ivec2 p) {
++  vec3 center = ReadColor(p);
++  vec3 left = ReadColor(p - ivec2(1, 0)), right = ReadColor(p + ivec2(1, 0));
++  vec3 up = ReadColor(p - ivec2(0, 1)), down = ReadColor(p + ivec2(0, 1));
++  float c = Luma(center), l = Luma(left), r = Luma(right), u = Luma(up), d = Luma(down);
++  float hi = max(c, max(max(l, r), max(u, d)));
++  float lo = min(c, min(min(l, r), min(u, d)));
++  float span = hi - lo;
++  if (span < max(0.035, 0.12 * hi)) return center;
++
++  vec2 dx = abs(vec2(l, r) - c), dy = abs(vec2(u, d) - c);
++  float ax = max(dx.x, dx.y), ay = max(dy.x, dy.y);
++  float corner = smoothstep(0.2, 0.85, min(ax, ay) / span);
++  vec3 x = dx.x > dx.y ? left : right;
++  vec3 y = dy.x > dy.y ? up : down;
++  vec3 adjacent = (x * ax + y * ay) / (ax + ay);
++  float stroke = max(min(dx.x, dx.y), min(dy.x, dy.y)) / span;
++  float amount = quality == 1u ? 0.22 : 0.38;
++  return mix(center, adjacent, amount * corner * (1.0 - 0.7 * stroke));
++}
++
++void main() {
++  vec3 rgb = SmoothCorner(ivec2(gl_FragCoord.xy));
++#ifdef USE_PWL
++  uvec3 i = uvec3(rgb * 1023.0 + 0.5);
++  color = vec4(ApplyPwl(i.r, 0u), ApplyPwl(i.g, 1u), ApplyPwl(i.b, 2u), 1.0);
++#else
++  uvec3 i = uvec3(rgb * 255.0 + 0.5);
++  color = vec4(texelFetch(ramp, int(i.r)).b, texelFetch(ramp, int(i.g)).g,
++               texelFetch(ramp, int(i.b)).r, 1.0);
++#endif
++}
++)";
++  return source;
++}
++
+ const char* GetSwapApplyGammaTablePixelRbSwapSource() {
+   return R"(#version 450
+@@ -1752,6 +1833,8 @@ bool VulkanCommandProcessor::SetupContext() {
+   swap_apply_gamma_pipeline_layout_create_info.pSetLayouts =
+       swap_apply_gamma_descriptor_set_layouts.data();
+-  swap_apply_gamma_pipeline_layout_create_info.pushConstantRangeCount = 0;
+-  swap_apply_gamma_pipeline_layout_create_info.pPushConstantRanges = nullptr;
++  const VkPushConstantRange edge_range = {VK_SHADER_STAGE_FRAGMENT_BIT, 0,
++                                          sizeof(SwapEdgeConstants)};
++  swap_apply_gamma_pipeline_layout_create_info.pushConstantRangeCount = 1;
++  swap_apply_gamma_pipeline_layout_create_info.pPushConstantRanges = &edge_range;
+   if (dfn.vkCreatePipelineLayout(device, &swap_apply_gamma_pipeline_layout_create_info, nullptr,
+                                  &swap_apply_gamma_pipeline_layout_) != VK_SUCCESS) {
+@@ -2030,7 +2113,7 @@ bool VulkanCommandProcessor::SetupContext() {
+         swap_apply_gamma_pipelines[i]);
+   }
+-  if (!vulkan_device->properties().imageViewFormatSwizzle) {
+-    auto create_rb_swap_pipeline = [&](const char* source, VkPipeline& pipeline_out,
+-                                       const char* pipeline_name) {
++  {
++    auto create_swap_pipeline = [&](const char* source, VkPipeline& pipeline_out,
++                                    const char* pipeline_name) {
+       std::vector<uint32_t> pixel_spirv;
+       std::string compile_error;
+@@ -2054,10 +2137,17 @@ bool VulkanCommandProcessor::SetupContext() {
+       dfn.vkDestroyShaderModule(device, pixel_shader_module, nullptr);
+     };
+-    create_rb_swap_pipeline(GetSwapApplyGammaTablePixelRbSwapSource(),
+-                            swap_apply_gamma_256_entry_table_rb_swap_pipeline_,
+-                            "swap gamma table red/blue fallback");
+-    create_rb_swap_pipeline(GetSwapApplyGammaPwlPixelRbSwapSource(),
+-                            swap_apply_gamma_pwl_rb_swap_pipeline_,
+-                            "swap gamma PWL red/blue fallback");
++    if (!vulkan_device->properties().imageViewFormatSwizzle) {
++      create_swap_pipeline(GetSwapApplyGammaTablePixelRbSwapSource(),
++                           swap_apply_gamma_256_entry_table_rb_swap_pipeline_,
++                           "swap gamma table red/blue fallback");
++      create_swap_pipeline(GetSwapApplyGammaPwlPixelRbSwapSource(),
++                           swap_apply_gamma_pwl_rb_swap_pipeline_,
++                           "swap gamma PWL red/blue fallback");
++    }
++    // Build once at device setup, never on a menu toggle or during skating.
++    create_swap_pipeline(GetSwapEdgePixelSource(false).c_str(), swap_edge_table_pipeline_,
++                         "swap edge AA table");
++    create_swap_pipeline(GetSwapEdgePixelSource(true).c_str(), swap_edge_pwl_pipeline_,
++                         "swap edge AA PWL");
+   }
+   dfn.vkDestroyShaderModule(device, swap_apply_gamma_pipeline_stages[0].module, nullptr);
+@@ -2297,4 +2387,7 @@ void VulkanCommandProcessor::ShutdownContext() {
+   ui::vulkan::util::DestroyAndNullHandle(dfn.vkDestroyPipeline, device,
+                                          swap_apply_gamma_256_entry_table_fxaa_luma_pipeline_);
++  ui::vulkan::util::DestroyAndNullHandle(dfn.vkDestroyPipeline, device, swap_edge_table_pipeline_);
++  ui::vulkan::util::DestroyAndNullHandle(dfn.vkDestroyPipeline, device, swap_edge_pwl_pipeline_);
++  swap_edge_quality_ = 0;
+   ui::vulkan::util::DestroyAndNullHandle(dfn.vkDestroyRenderPass, device,
+                                          swap_apply_gamma_render_pass_);
+@@ -2926,5 +3019,13 @@ void VulkanCommandProcessor::IssueSwap(uint32_t frontbuffer_ptr, uint32_t frontb
+               select_swap_apply_gamma_compute_pipeline(use_pwl_gamma_ramp, false);
+         }
+-        if (swap_source_requires_compute_rb_swap &&
++        // Prefer an explicit FXAA request. No application MSAA flag means no
++        // edge pass, including in SDK-only tools. Retain the original gamma
++        // pipeline if compiling either of the optional shaders failed.
++        const VkPipeline edge_pipeline = use_pwl_gamma_ramp ? swap_edge_pwl_pipeline_
++                                                            : swap_edge_table_pipeline_;
++        const uint32_t quality = uint32_t(REXCVAR_GET(vulkan_aa));
++        const bool use_edge = quality && edge_pipeline && !use_fxaa &&
++                              rex::cvar::Query<bool>("scene_msaa_off");
++        if (!use_edge && swap_source_requires_compute_rb_swap &&
+             swap_apply_gamma_compute_pipeline == VK_NULL_HANDLE) {
+           static bool compute_rb_swap_fallback_missing_logged = false;
+@@ -2938,5 +3039,9 @@ void VulkanCommandProcessor::IssueSwap(uint32_t frontbuffer_ptr, uint32_t frontb
+           }
+         }
+-        bool use_compute_gamma = swap_apply_gamma_compute_pipeline != VK_NULL_HANDLE;
++        const bool use_compute_gamma = !use_edge && swap_apply_gamma_compute_pipeline != VK_NULL_HANDLE;
++        if (swap_edge_quality_ != (use_edge ? quality : 0u)) {
++          swap_edge_quality_ = use_edge ? quality : 0u;
++          if (use_edge) REXGPU_INFO("Vulkan edge AA active (level {})", quality);
++        }
+ 
+         // TODO(Triang3l): FXAA can result in more than 8 bits of precision.
+@@ -3303,5 +3408,12 @@ void VulkanCommandProcessor::IssueSwap(uint32_t frontbuffer_ptr, uint32_t frontb
+                                                      ? swap_apply_gamma_pwl_pipeline_
+                                                      : swap_apply_gamma_256_entry_table_pipeline_;
+-          if (!vulkan_device->properties().imageViewFormatSwizzle && swap_source_needs_rb_swap) {
++          if (use_edge) {
++            swap_apply_gamma_pipeline = edge_pipeline;
++            const SwapEdgeConstants constants{guest_output_width, guest_output_height, quality,
++                                              uint32_t(swap_source_requires_compute_rb_swap)};
++            deferred_command_buffer_.CmdVkPushConstants(
++                swap_apply_gamma_pipeline_layout_, VK_SHADER_STAGE_FRAGMENT_BIT, 0,
++                sizeof(constants), &constants);
++          } else if (!vulkan_device->properties().imageViewFormatSwizzle && swap_source_needs_rb_swap) {
+             VkPipeline swap_apply_gamma_rb_swap_pipeline =
+                 use_pwl_gamma_ramp ? swap_apply_gamma_pwl_rb_swap_pipeline_

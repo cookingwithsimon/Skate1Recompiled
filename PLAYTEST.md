@@ -1,4 +1,4 @@
-# Windows and Linux integration test notes
+# Integration test notes
 
 The portable build uses the existing extracted game. Each portable folder has
 its own saves under `userdata`. Keep the new DLLs beside the executable. The GPU
@@ -21,6 +21,43 @@ Edit `skate1.toml` beside the executable with the game closed. The
 | Test audio | Try `audio_force_stereo = true` and `audio_smooth_credits = true` separately. Both default to false. |
 | Adjust controls | Set `left_stick_deadzone_percentage` or `right_stick_deadzone_percentage` to a fraction such as 0.12. Set `hid_rumble_enabled = false` to disable vibration. |
 | Collect diagnostics | Set `audio_stats = true` and `skate1_frame_stats = true`. Record the backend, device, scale, location and steps. Check logs for private paths before sharing. |
+
+## Mac frame timing and anti-aliasing
+
+1. Reapply the SDK patches and rebuild the game and GPU plugin together.
+   Keep your save and cache. Set 720p, a 30 FPS cap, High AA and
+   `skate1_frame_stats = true`. Leave `async_shader_compilation = false`.
+   Check the log for `Vulkan edge AA active (level 2)`.
+2. Open skater selection, then skate the same Downtown route for at least
+   five minutes. Repeat after restarting. Keep the two logs separate so
+   first-use costs are visible. On the second launch, look for
+   `Created ... graphics pipelines from Vulkan storage` with a nonzero count.
+   Check the longest `Skate 1 selection` frame,
+   then find any `Skate 1 long frame` lines over 100 ms. Compare
+   `previous_swap_ms` with nearby `First use of` pipeline timings.
+3. To isolate a regression, repeat with `vulkan_parallel_pipeline_creation = false`.
+   Keep the other settings unchanged. Compare the same route and cache state.
+4. In a fixed view of a rail, switch between Off, Low and High. Inspect
+   diagonal edges, thin lines, lettering and shadow detail. Keep 4x MSAA
+   disabled for the frame timing comparison.
+
+In a Windows Vulkan stress test, a temporary test plugin added 40 ms
+to each pipeline compilation. With an empty game cache, serial compilation
+produced a 651 ms selection frame and a 1,022 ms gameplay frame. Parallel
+compilation reduced these peaks to 46 ms and 126 ms. A separate run with
+the regular plugin restored all 104 requested pipelines from storage.
+These results test scheduling and cache reuse. Apple Silicon timings are
+still needed.
+
+## Native resolution changes on Windows and Linux
+
+Select Native in Graphics and restart. In Downtown, open Settings with F1
+or RB + Start. Apply 720p, 1080p, 1440p, 4K and 720p in sequence. Check
+the `native guest output` dimensions after each change. The HUD corners
+should stay visible and the camera should keep the same framing. Restart
+with 4K selected and confirm the first native frame is 3840x2160.
+Collect timings separately from frame captures, which can stall the game
+while copying a full-resolution image.
 
 ## Sidekick name entry
 

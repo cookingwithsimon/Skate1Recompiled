@@ -1,0 +1,491 @@
+diff --git a/include/rex/graphics/vulkan/deferred_command_buffer.h b/include/rex/graphics/vulkan/deferred_command_buffer.h
+index 5aeec6b..447f5f8 100644
+--- a/include/rex/graphics/vulkan/deferred_command_buffer.h
++++ b/include/rex/graphics/vulkan/deferred_command_buffer.h
+@@ -10,6 +10,7 @@
+  * @modified    Tom Clay, 2026 - Adapted for ReXGlue runtime
+  */
+ 
++#include <atomic>
+ #include <cstddef>
+ #include <cstdint>
+ #include <cstring>
+@@ -101,6 +102,15 @@ class DeferredCommandBuffer {
+     args.pipeline = pipeline;
+   }
+ 
++  // Binds a graphics pipeline that a creation thread may still be building. The
++  // slot is read in Execute, by which time creation must have finished. Draws
++  // are dropped until the next bind if it failed.
++  void CmdBindPendingGraphicsPipeline(const std::atomic<VkPipeline>* pipeline_slot) {
++    auto& args = *reinterpret_cast<ArgsBindPendingGraphicsPipeline*>(WriteCommand(
++        Command::kBindPendingGraphicsPipeline, sizeof(ArgsBindPendingGraphicsPipeline)));
++    args.pipeline_slot = pipeline_slot;
++  }
++
+   void CmdVkBindVertexBuffers(uint32_t first_binding, uint32_t binding_count,
+                               const VkBuffer* buffers, const VkDeviceSize* offsets) {
+     size_t arguments_size = rex::align(sizeof(ArgsVkBindVertexBuffers), alignof(VkBuffer));
+@@ -432,6 +442,7 @@ class DeferredCommandBuffer {
+     kVkBindDescriptorSets,
+     kVkBindIndexBuffer,
+     kVkBindPipeline,
++    kBindPendingGraphicsPipeline,
+     kVkBindVertexBuffers,
+     kVkClearAttachments,
+     kVkClearColorImage,
+@@ -520,6 +531,10 @@ class DeferredCommandBuffer {
+     VkPipeline pipeline;
+   };
+ 
++  struct ArgsBindPendingGraphicsPipeline {
++    const std::atomic<VkPipeline>* pipeline_slot;
++  };
++
+   struct ArgsVkBindVertexBuffers {
+     uint32_t first_binding;
+     uint32_t binding_count;
+diff --git a/include/rex/graphics/vulkan/pipeline_cache.h b/include/rex/graphics/vulkan/pipeline_cache.h
+index 7b938b9..baeca0f 100644
+--- a/include/rex/graphics/vulkan/pipeline_cache.h
++++ b/include/rex/graphics/vulkan/pipeline_cache.h
+@@ -96,7 +96,12 @@ class VulkanPipelineCache {
+   bool IsCreatingPipelines() const;
+   void GetPipelineAndLayoutByHandle(void* handle, VkPipeline& pipeline_out,
+                                     const PipelineLayoutProvider*& pipeline_layout_out,
+-                                    bool* is_placeholder_out = nullptr) const;
++                                    bool* is_placeholder_out = nullptr,
++                                    bool* is_pending_out = nullptr) const;
++  // For binding a pending pipeline. Stable until the cache is shut down.
++  static const std::atomic<VkPipeline>* GetPipelineSlot(const void* handle) {
++    return &reinterpret_cast<const Pipeline*>(handle)->pipeline;
++  }
+ 
+  private:
+   REXPACKEDSTRUCT(ShaderStoredHeader, {
+@@ -238,13 +243,17 @@ class VulkanPipelineCache {
+     // destroyed by it while the pipeline cache is active.
+     std::atomic<const PipelineLayoutProvider*> pipeline_layout{nullptr};
+     std::atomic<bool> is_placeholder{false};
++    // Queued on the creation threads without a placeholder. The layout is
++    // already set. Cleared after the pipeline is stored or its creation fails.
++    std::atomic<bool> is_pending{false};
+     Pipeline() = default;
+     Pipeline(const PipelineLayoutProvider* pipeline_layout_provider)
+         : pipeline_layout(pipeline_layout_provider) {}
+     Pipeline(const Pipeline& other)
+         : pipeline(other.pipeline.load(std::memory_order_acquire)),
+           pipeline_layout(other.pipeline_layout.load(std::memory_order_acquire)),
+-          is_placeholder(other.is_placeholder.load(std::memory_order_acquire)) {}
++          is_placeholder(other.is_placeholder.load(std::memory_order_acquire)),
++          is_pending(other.is_pending.load(std::memory_order_acquire)) {}
+     Pipeline& operator=(const Pipeline& other) {
+       if (this == &other) {
+         return *this;
+@@ -254,6 +263,7 @@ class VulkanPipelineCache {
+                             std::memory_order_release);
+       is_placeholder.store(other.is_placeholder.load(std::memory_order_acquire),
+                            std::memory_order_release);
++      is_pending.store(other.is_pending.load(std::memory_order_acquire), std::memory_order_release);
+       return *this;
+     }
+   };
+@@ -463,6 +473,8 @@ class VulkanPipelineCache {
+                       PipelineCreationArgumentsPriorityComparator>
+       creation_queue_;
+   size_t creation_threads_busy_ = 0;
++  // Command processor thread only.
++  uint32_t parallel_creations_in_submission_ = 0;
+   bool startup_loading_ = false;
+   std::unique_ptr<rex::thread::Event> creation_completion_event_;
+   bool creation_completion_set_event_ = false;
+diff --git a/src/core/filesystem_posix.cpp b/src/core/filesystem_posix.cpp
+index a4eb873..8e984d7 100644
+--- a/src/core/filesystem_posix.cpp
++++ b/src/core/filesystem_posix.cpp
+@@ -147,7 +147,14 @@ std::filesystem::path GetUserFolder() {
+ }
+ 
+ FILE* OpenFile(const std::filesystem::path& path, const std::string_view mode) {
+-  return fopen(path.c_str(), std::string(mode).c_str());
++  FILE* file = fopen(path.c_str(), std::string(mode).c_str());
++  // glibc and the Windows CRT start reading an "a+" stream at the beginning.
++  // BSD libc, including macOS, starts at the end, where a cache header reads
++  // as missing. Writes are appended regardless of the read position.
++  if (file && mode.starts_with('a') && mode.find('+') != std::string_view::npos) {
++    rex_fseeko64(file, 0, SEEK_SET);
++  }
++  return file;
+ }
+ 
+ bool Seek(FILE* file, int64_t offset, int origin) {
+diff --git a/src/graphics/vulkan/command_processor.cpp b/src/graphics/vulkan/command_processor.cpp
+index a509359..e02b814 100644
+--- a/src/graphics/vulkan/command_processor.cpp
++++ b/src/graphics/vulkan/command_processor.cpp
+@@ -4556,11 +4556,12 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t
+       return draw_fail("configure_pipeline");
+     }
+     bool pipeline_is_placeholder = false;
++    bool pipeline_is_pending = false;
+     // Reload the current handle state to observe async hot-swap completions that
+     // may happen between pipeline configuration and binding.
+     pipeline_cache_->GetPipelineAndLayoutByHandle(pipeline_handle, pipeline,
+                                                   pipeline_layout_provider,
+-                                                  &pipeline_is_placeholder);
++                                                  &pipeline_is_placeholder, &pipeline_is_pending);
+     if (REXCVAR_GET(async_shader_compilation) && pipeline_is_placeholder) {
+       frame_used_async_placeholder_pipeline_ = true;
+       if (debug_log_frame) {
+@@ -4568,11 +4569,19 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t
+       }
+       return true;
+     }
+-    if (pipeline == VK_NULL_HANDLE || pipeline_layout_provider == nullptr) {
++    if ((pipeline == VK_NULL_HANDLE && !pipeline_is_pending) ||
++        pipeline_layout_provider == nullptr) {
+       return draw_fail("pipeline_lookup");
+     }
+   }
+-  if (current_guest_graphics_pipeline_ != pipeline) {
++  if (pipeline == VK_NULL_HANDLE) {
++    // Resolved when the submission is replayed, after creation has finished.
++    // Leave no cached pipeline so later draws and external binds rebind.
++    deferred_command_buffer_.CmdBindPendingGraphicsPipeline(
++        VulkanPipelineCache::GetPipelineSlot(pipeline_handle));
++    current_guest_graphics_pipeline_ = VK_NULL_HANDLE;
++    current_external_graphics_pipeline_ = VK_NULL_HANDLE;
++  } else if (current_guest_graphics_pipeline_ != pipeline) {
+     deferred_command_buffer_.CmdVkBindPipeline(VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
+     current_guest_graphics_pipeline_ = pipeline;
+     current_external_graphics_pipeline_ = VK_NULL_HANDLE;
+diff --git a/src/graphics/vulkan/deferred_command_buffer.cpp b/src/graphics/vulkan/deferred_command_buffer.cpp
+index 44c1ac8..19a4d80 100644
+--- a/src/graphics/vulkan/deferred_command_buffer.cpp
++++ b/src/graphics/vulkan/deferred_command_buffer.cpp
+@@ -42,6 +42,7 @@ void DeferredCommandBuffer::Execute(VkCommandBuffer command_buffer) {
+       command_processor_.GetVulkanDevice()->functions();
+   const uintmax_t* stream = command_stream_.data();
+   size_t stream_remaining = command_stream_.size();
++  bool graphics_pipeline_valid = true;
+   while (stream_remaining) {
+     const CommandHeader& header = *reinterpret_cast<const CommandHeader*>(stream);
+     stream += kCommandHeaderSizeElements;
+@@ -101,6 +102,18 @@ void DeferredCommandBuffer::Execute(VkCommandBuffer command_buffer) {
+       case Command::kVkBindPipeline: {
+         auto& args = *reinterpret_cast<const ArgsVkBindPipeline*>(stream);
+         dfn.vkCmdBindPipeline(command_buffer, args.pipeline_bind_point, args.pipeline);
++        if (args.pipeline_bind_point == VK_PIPELINE_BIND_POINT_GRAPHICS) {
++          graphics_pipeline_valid = true;
++        }
++      } break;
++
++      case Command::kBindPendingGraphicsPipeline: {
++        auto& args = *reinterpret_cast<const ArgsBindPendingGraphicsPipeline*>(stream);
++        VkPipeline pipeline = args.pipeline_slot->load(std::memory_order_acquire);
++        graphics_pipeline_valid = pipeline != VK_NULL_HANDLE;
++        if (graphics_pipeline_valid) {
++          dfn.vkCmdBindPipeline(command_buffer, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
++        }
+       } break;
+ 
+       case Command::kVkBindVertexBuffers: {
+@@ -192,14 +205,18 @@ void DeferredCommandBuffer::Execute(VkCommandBuffer command_buffer) {
+ 
+       case Command::kVkDraw: {
+         auto& args = *reinterpret_cast<const ArgsVkDraw*>(stream);
+-        dfn.vkCmdDraw(command_buffer, args.vertex_count, args.instance_count, args.first_vertex,
+-                      args.first_instance);
++        if (graphics_pipeline_valid) {
++          dfn.vkCmdDraw(command_buffer, args.vertex_count, args.instance_count, args.first_vertex,
++                        args.first_instance);
++        }
+       } break;
+ 
+       case Command::kVkDrawIndexed: {
+         auto& args = *reinterpret_cast<const ArgsVkDrawIndexed*>(stream);
+-        dfn.vkCmdDrawIndexed(command_buffer, args.index_count, args.instance_count,
+-                             args.first_index, args.vertex_offset, args.first_instance);
++        if (graphics_pipeline_valid) {
++          dfn.vkCmdDrawIndexed(command_buffer, args.index_count, args.instance_count,
++                               args.first_index, args.vertex_offset, args.first_instance);
++        }
+       } break;
+ 
+       case Command::kVkEndQuery: {
+diff --git a/src/graphics/vulkan/pipeline_cache.cpp b/src/graphics/vulkan/pipeline_cache.cpp
+index 557bb2b..eb8177c 100644
+--- a/src/graphics/vulkan/pipeline_cache.cpp
++++ b/src/graphics/vulkan/pipeline_cache.cpp
+@@ -12,6 +12,7 @@
+ #include <algorithm>
+ #include <array>
+ #include <atomic>
++#include <chrono>
+ #include <cstdint>
+ #include <cstring>
+ #include <memory>
+@@ -47,6 +48,7 @@
+ #include <rex/hash.h>
+ #include <rex/logging.h>
+ #include <rex/math.h>
++#include <rex/platform.h>
+ #include <rex/types.h>
+ #include <rex/ui/vulkan/util.h>
+ 
+@@ -56,6 +58,12 @@ REXCVAR_DEFINE_INT32(
+     .range(-1, 32)
+     .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
+ 
++REXCVAR_DEFINE_BOOL(vulkan_parallel_pipeline_creation, REX_PLATFORM_MAC != 0, "GPU/Vulkan",
++                    "When async_shader_compilation is off, create the pipelines first used in a "
++                    "submission on the creation threads and wait for all of them once before "
++                    "submitting it. No draws are skipped")
++    .lifecycle(rex::cvar::Lifecycle::kHotReload);
++
+ REXCVAR_DEFINE_BOOL(vulkan_tessellation_wireframe, false, "GPU/Vulkan",
+                     "Render tessellation as wireframe")
+     .lifecycle(rex::cvar::Lifecycle::kHotReload);
+@@ -415,6 +423,8 @@ void VulkanPipelineCache::InitializeShaderStorage(const std::filesystem::path& c
+   // Initialize the pipeline storage stream - read pipeline descriptions and
+   // collect used shader modifications to translate.
+   std::vector<PipelineStoredDescription> pipeline_stored_descriptions;
++  // Including the ones for features this device doesn't support.
++  size_t pipeline_storage_valid_count = 0;
+   // <Shader hash, modification bits>.
+   std::set<std::pair<uint64_t, uint64_t>> shader_translations_needed;
+   auto pipeline_storage_file_path =
+@@ -490,6 +500,7 @@ void VulkanPipelineCache::InitializeShaderStorage(const std::filesystem::path& c
+         }
+       }
+       pipeline_stored_descriptions.resize(pipeline_storage_kept_count);
++      pipeline_storage_valid_count = pipeline_storage_read_count;
+       if (pipeline_storage_skipped_unsupported_count || pipeline_storage_skipped_corrupted_count) {
+         REXGPU_INFO(
+             "VulkanPipelineCache: Pipeline storage filtering kept {} descriptions (skipped {} "
+@@ -693,8 +704,8 @@ void VulkanPipelineCache::InitializeShaderStorage(const std::filesystem::path& c
+   rex::filesystem::TruncateStdioFile(
+       pipeline_storage_file_,
+       uint64_t(sizeof(pipeline_storage_file_header) +
+-               sizeof(PipelineStoredDescription) * pipeline_stored_descriptions.size()));
+-  if (pipeline_stored_descriptions.empty()) {
++               sizeof(PipelineStoredDescription) * pipeline_storage_valid_count));
++  if (!pipeline_storage_valid_count) {
+     rex::filesystem::TruncateStdioFile(pipeline_storage_file_, 0);
+     pipeline_storage_file_header.magic = pipeline_storage_magic;
+     pipeline_storage_file_header.magic_api = pipeline_storage_magic_api;
+@@ -769,6 +780,7 @@ void VulkanPipelineCache::EndSubmission() {
+     if (startup_loading) {
+       creation_request_cond_.notify_one();
+     } else {
++      const auto wait_start = std::chrono::steady_clock::now();
+       // Help worker threads on the processor thread to reduce warm-up latency.
+       CreateQueuedPipelinesOnProcessorThread();
+       bool await_creation_completion_event;
+@@ -786,6 +798,16 @@ void VulkanPipelineCache::EndSubmission() {
+         creation_request_cond_.notify_one();
+         rex::thread::Wait(creation_completion_event_.get(), false);
+       }
++      if (parallel_creations_in_submission_) {
++        const double wait_ms = std::chrono::duration<double, std::milli>(
++                                   std::chrono::steady_clock::now() - wait_start)
++                                   .count();
++        if (wait_ms >= 20.0) {
++          REXGPU_INFO("First use of {} graphics pipelines delayed a submission by {:.1f} ms",
++                      parallel_creations_in_submission_, wait_ms);
++        }
++        parallel_creations_in_submission_ = 0;
++      }
+     }
+   }
+ 
+@@ -1128,8 +1150,10 @@ bool VulkanPipelineCache::ConfigurePipeline(
+ 
+   auto it = pipelines_.find(description);
+   if (it != pipelines_.end()) {
++    // Checked first because creation stores the pipeline before clearing it.
++    const bool found_pending = it->second.is_pending.load(std::memory_order_acquire);
+     VkPipeline found_pipeline = it->second.pipeline.load(std::memory_order_acquire);
+-    if (found_pipeline == VK_NULL_HANDLE) {
++    if (found_pipeline == VK_NULL_HANDLE && !found_pending) {
+       PipelineCreationArguments creation_arguments;
+       if (!TryGetPipelineCreationArgumentsForDescription(description, &*it, creation_arguments) ||
+           !EnsurePipelineCreated(creation_arguments)) {
+@@ -1145,7 +1169,7 @@ bool VulkanPipelineCache::ConfigurePipeline(
+     if (pipeline_handle_out) {
+       *pipeline_handle_out = &it->second;
+     }
+-    return pipeline_out != VK_NULL_HANDLE && pipeline_layout_out != nullptr;
++    return (pipeline_out != VK_NULL_HANDLE || found_pending) && pipeline_layout_out != nullptr;
+   }
+ 
+   // Create the pipeline if not already existing.
+@@ -1177,7 +1201,26 @@ bool VulkanPipelineCache::ConfigurePipeline(
+     }
+   }
+ 
+-  if (!queued_async_creation && !EnsurePipelineCreated(creation_arguments_real)) {
++  // The deferred command buffer resolves these at the end of the submission, so
++  // several first uses in a frame overlap instead of adding up. Requires the
++  // caller to accept a handle for a pipeline that doesn't exist yet.
++  const bool queued_parallel_creation = !use_async && pipeline_handle_out &&
++                                        REXCVAR_GET(vulkan_parallel_pipeline_creation) &&
++                                        !creation_threads_.empty();
++  if (queued_parallel_creation) {
++    pipeline.second.pipeline_layout.store(creation_arguments_real.pipeline_layout,
++                                          std::memory_order_release);
++    pipeline.second.is_pending.store(true, std::memory_order_release);
++    {
++      std::lock_guard<std::mutex> lock(creation_request_lock_);
++      creation_queue_.push(creation_arguments_real);
++    }
++    creation_request_cond_.notify_one();
++    ++parallel_creations_in_submission_;
++  }
++
++  if (!queued_async_creation && !queued_parallel_creation &&
++      !EnsurePipelineCreated(creation_arguments_real)) {
+     pipelines_.erase(description);
+     return false;
+   }
+@@ -1203,7 +1246,8 @@ bool VulkanPipelineCache::ConfigurePipeline(
+   if (pipeline_handle_out) {
+     *pipeline_handle_out = &pipeline.second;
+   }
+-  return pipeline_out != VK_NULL_HANDLE && pipeline_layout_out != nullptr;
++  return (pipeline_out != VK_NULL_HANDLE || queued_parallel_creation) &&
++         pipeline_layout_out != nullptr;
+ }
+ 
+ bool VulkanPipelineCache::IsCreatingPipelines() const {
+@@ -1216,7 +1260,12 @@ bool VulkanPipelineCache::IsCreatingPipelines() const {
+ 
+ void VulkanPipelineCache::GetPipelineAndLayoutByHandle(
+     void* handle, VkPipeline& pipeline_out, const PipelineLayoutProvider*& pipeline_layout_out,
+-    bool* is_placeholder_out) const {
++    bool* is_placeholder_out, bool* is_pending_out) const {
++  if (is_pending_out) {
++    // Before the pipeline, so a creation finishing now isn't seen as failed.
++    *is_pending_out = handle && reinterpret_cast<const Pipeline*>(handle)->is_pending.load(
++                                    std::memory_order_acquire);
++  }
+   if (!handle) {
+     pipeline_out = VK_NULL_HANDLE;
+     pipeline_layout_out = nullptr;
+@@ -3560,6 +3609,7 @@ void VulkanPipelineCache::CreationThread(size_t thread_index) {
+                                                            std::memory_order_release);
+       }
+     }
++    creation_arguments.pipeline->second.is_pending.store(false, std::memory_order_release);
+ 
+     {
+       std::lock_guard<std::mutex> lock(creation_request_lock_);
+@@ -3593,6 +3643,7 @@ void VulkanPipelineCache::CreateQueuedPipelinesOnProcessorThread() {
+                                                            std::memory_order_release);
+       }
+     }
++    creation_arguments.pipeline->second.is_pending.store(false, std::memory_order_release);
+   }
+ }
+ 
+diff --git a/src/graphics/vulkan/render_target_cache.cpp b/src/graphics/vulkan/render_target_cache.cpp
+index f0bc473..e633582 100644
+--- a/src/graphics/vulkan/render_target_cache.cpp
++++ b/src/graphics/vulkan/render_target_cache.cpp
+@@ -11,6 +11,7 @@
+ 
+ #include <algorithm>
+ #include <array>
++#include <chrono>
+ #include <cstddef>
+ #include <cstdint>
+ #include <cstring>
+@@ -4468,11 +4469,22 @@ VkShaderModule VulkanRenderTargetCache::GetTransferShader(TransferShaderKey key)
+   return shader_module;
+ }
+ 
++// These are built while the guest waits, so make slow ones attributable.
++static void LogSlowRenderTargetPipeline(const char* kind, uint32_t key,
++                                        std::chrono::steady_clock::time_point start) {
++  const double ms =
++      std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
++  if (ms >= 20.0) {
++    REXGPU_INFO("Created render target {} pipeline 0x{:08X} in {:.1f} ms", kind, key, ms);
++  }
++}
++
+ VkPipeline const* VulkanRenderTargetCache::GetTransferPipelines(TransferPipelineKey key) {
+   auto pipeline_it = transfer_pipelines_.find(key);
+   if (pipeline_it != transfer_pipelines_.end()) {
+     return pipeline_it->second[0] != VK_NULL_HANDLE ? pipeline_it->second.data() : nullptr;
+   }
++  const auto creation_start = std::chrono::steady_clock::now();
+ 
+   const TransferModeInfo& mode = kTransferModes[size_t(key.shader_key.mode)];
+ 
+@@ -4747,6 +4759,7 @@ VkPipeline const* VulkanRenderTargetCache::GetTransferPipelines(TransferPipeline
+       }
+     }
+   }
++  LogSlowRenderTargetPipeline("transfer", key.shader_key.key, creation_start);
+   return transfer_pipelines_.emplace(key, pipelines).first->second.data();
+ }
+ 
+@@ -5552,6 +5565,7 @@ VkPipeline VulkanRenderTargetCache::GetDumpPipeline(DumpPipelineKey key) {
+   if (pipeline_it != dump_pipelines_.end()) {
+     return pipeline_it->second;
+   }
++  const auto creation_start = std::chrono::steady_clock::now();
+ 
+   std::vector<spv::Id> id_vector_temp;
+ 
+@@ -6090,6 +6104,7 @@ VkPipeline VulkanRenderTargetCache::GetDumpPipeline(DumpPipelineKey key) {
+         key.is_depth ? xenos::GetDepthRenderTargetFormatName(key.GetDepthFormat())
+                      : xenos::GetColorRenderTargetFormatName(key.GetColorFormat()));
+   }
++  LogSlowRenderTargetPipeline("dump", key.key, creation_start);
+   dump_pipelines_.emplace(key, pipeline);
+   return pipeline;
+ }
+diff --git a/src/ui/vulkan/vulkan_moltenvk.cpp b/src/ui/vulkan/vulkan_moltenvk.cpp
+index e2e2c16..f86d255 100644
+--- a/src/ui/vulkan/vulkan_moltenvk.cpp
++++ b/src/ui/vulkan/vulkan_moltenvk.cpp
+@@ -187,6 +187,11 @@ MacOSVulkanRuntimePaths DetectMacOSVulkanRuntimePaths() {
+ }
+ 
+ void ConfigureMacOSVulkanEnvironment(const MacOSVulkanRuntimePaths& paths) {
++  // Metal otherwise limits how many shaders and pipelines compile at once, so
++  // the pipeline creation threads would mostly wait. Read by MoltenVK when it
++  // loads. An existing user value is kept.
++  setenv("MVK_CONFIG_SHOULD_MAXIMIZE_CONCURRENT_COMPILATION", "1", 0);
++
+   if (!paths.sdk_root.empty()) {
+     const char* vulkan_sdk = std::getenv("VULKAN_SDK");
+     if (!vulkan_sdk || !vulkan_sdk[0]) {
+diff --git a/tests/unit/core/filesystem_test.cpp b/tests/unit/core/filesystem_test.cpp
+index c19bab2..391e7c9 100644
+--- a/tests/unit/core/filesystem_test.cpp
++++ b/tests/unit/core/filesystem_test.cpp
+@@ -125,3 +125,21 @@ TEST_CASE("OpenExisting failed read reports zero bytes", "[filesystem]") {
+   CHECK_FALSE(handle->Read(0, buffer.data(), buffer.size(), &bytes_read));
+   CHECK(bytes_read == 0);
+ }
++
++// The shader and pipeline caches read their header right after opening the file
++// and erase it if the header is missing.
++TEST_CASE("OpenFile a+ reads from the start and appends", "[filesystem]") {
++  ScopedTempFile temp;
++  FILE* file = rex::filesystem::OpenFile(temp.path(), "a+b");
++  REQUIRE(file != nullptr);
++  CHECK(rex::filesystem::Tell(file) == 0);
++  std::array<char, kPayload.size()> contents{};
++  CHECK(fread(contents.data(), 1, contents.size(), file) == contents.size());
++  CHECK(std::string_view(contents.data(), contents.size()) == kPayload);
++
++  // The caches truncate to the last valid record, then append new ones.
++  CHECK(rex::filesystem::TruncateStdioFile(file, 3));
++  CHECK(fwrite("!", 1, 1, file) == 1);
++  CHECK(fclose(file) == 0);
++  CHECK(std::filesystem::file_size(temp.path()) == 4);
++}

@@ -42,7 +42,7 @@ index cfd7c6c..e6ec22f 100644
  
  #include <rex/cvar.h>
  #include <rex/graphics/native_guest_renderer.h>
-@@ -176,20 +175,13 @@ bool (*g_get_gamma_ramp)(uint32_t*) = nullptr;
+@@ -176,20 +175,15 @@ bool (*g_get_gamma_ramp)(uint32_t*) = nullptr;
  bool RegisterPresenter() {
    using SetRenderer = void (*)(rex::graphics::NativeGuestOutputRenderer, void*);
    SetRenderer set = nullptr;
@@ -64,6 +64,8 @@ index cfd7c6c..e6ec22f 100644
 +  if (HMODULE module = GetModuleHandleW(SKATE1_GPU_MODULE)) {
 +    set = reinterpret_cast<SetRenderer>(
 +        GetProcAddress(module, "rex_gpu_set_native_guest_output_renderer"));
++    g_set_output_size = reinterpret_cast<void (*)(uint32_t, uint32_t)>(
++        GetProcAddress(module, "rex_gpu_set_native_guest_output_size"));
 +    g_get_gamma_ramp = reinterpret_cast<bool (*)(uint32_t*)>(
 +        GetProcAddress(module, "rex_gpu_get_native_gamma_ramp"));
 +  }

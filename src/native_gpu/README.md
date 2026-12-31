@@ -29,8 +29,8 @@ apply to build-local copies of that version. The external source stays intact.
 
 ## Test
 
-Open Settings with F1 or RB + Start. Select 1280 x 720, turn anti-aliasing
-off and select **Graphics → Renderer → Native (beta)**. Apply and restart.
+Open Settings with F1 or RB + Start. Select **Graphics → Renderer → Native (beta)**.
+Apply and restart. This automatically disables scene MSAA.
 The log should show the Plume device followed by `native_gpu: presenting native frames`.
 After restart, Graphics shows native edge smoothing (Off, Low, High)
 and brightness (70–110%). Both apply immediately. The final Vulkan pass
@@ -50,9 +50,15 @@ The title's D3D hooks record draws for the native Vulkan renderer. The SDK
 still handles presentation, guest command processing and fallback passes.
 On Windows the graphics API setting selects the SDK backend. Native draws
 use Vulkan even with the D3D12 presenter. The plugin exports the callback
-registration entry point. This integration currently targets 16:9 at 720p.
-Higher scales, ultrawide, replay photos and color matching need separate
-validation on the native path. Use Xenos for those features.
+registration entry point. The native scene uses 16:9. Change **Display →
+Render resolution** while running, or set `native_gpu_render_scale` to
+100, 150, 200 or 300 for 720p, 1080p, 1440p or 2160p. Keep the SDK scales
+at 1. The game still reports a 720p video mode. The renderer scales scene
+targets, viewports and resolves, then hands the full frame to the presenter.
+Small effects and source assets retain their original detail. Look for
+`native_gpu: native guest output 3840x2160` when checking 4K.
+Ultrawide, replay photos and color matching need separate validation on
+the native path. Use Xenos for those features.
 
 For regression testing, run through the logos, select an existing skater and
 enter Downtown Freeskate. Stay in game for at least 1,000 frames. The original

@@ -1,0 +1,153 @@
+diff --git a/orig/live_renderer.cpp b/scale/live_renderer.cpp
+index cfd7c6c..86a2e02 100644
+--- a/orig/live_renderer.cpp
++++ b/scale/live_renderer.cpp
+@@ -27,5 +27,4 @@
+ #include <optional>
+ #include <thread>
+-#include <unordered_set>
+ #include <string>
+ #include <vector>
+@@ -50,6 +49,6 @@ REXCVAR_DEFINE_BOOL(native_gpu_render, false, "Skate1",
+ REXCVAR_DEFINE_INT32(native_gpu_render_scale, 100, "Skate1",
+                      "Render and display the scene at this percentage of the console's "
+-                     "resolution, 200 being 1440p: more GPU work")
+-    .range(100, 200)
++                     "resolution: 150 for 1080p, 200 for 1440p, 300 for 4K")
++    .range(100, 300)
+     .lifecycle(rex::cvar::Lifecycle::kHotReload);
+ 
+@@ -160,8 +159,10 @@ uint32_t g_calm_frames = 0;
+ double g_shown_ms = 0.0;
+ uint32_t g_shown = 0;
+-// Presenter-side upload buffer and the guest output images already written.
+-rex::graphics::nrhi::Buffer* g_upload = nullptr;
+-uint64_t g_upload_size = 0;
+-std::unordered_set<rex::graphics::nrhi::Texture*> g_written_outputs;
++// At high resolutions the GPU may still be copying the preceding frame.
++struct Upload {
++  rex::graphics::nrhi::Buffer* buffer = nullptr;
++  uint64_t size = 0, submission = 0;
++};
++std::deque<Upload> g_uploads;
+ 
+ // Native guest output renderer (rex/graphics/native_guest_renderer.h): copies
+@@ -225,28 +226,47 @@ bool PresentNativeFrame(const rex::graphics::NativeGuestOutputRenderContext& con
+   }
+   if (g_frame.pixels.empty() || !context.guest_output) return false;
+-  const uint32_t width = std::min(g_frame.width, context.guest_output->width());
+-  const uint32_t height = std::min(g_frame.height, context.guest_output->height());
++  const uint32_t width = g_frame.width, height = g_frame.height;
++  // A new frame can arrive after the command thread sized this swap.
++  // Let it resize on the next refresh rather than copying a cropped image.
++  if (width != context.guest_output->width() || height != context.guest_output->height()) return false;
++  static uint32_t last_width = 0, last_height = 0;
++  if (width != last_width || height != last_height) {
++    REXLOG_INFO("native_gpu: native guest output {}x{}", width, height);
++    last_width = width;
++    last_height = height;
++  }
+   const uint32_t row_pitch = (width * 4 + nrhi::kRowPitchAlignment - 1) & ~(nrhi::kRowPitchAlignment - 1);
+   const uint64_t size = uint64_t(row_pitch) * height;
+-  if (g_upload_size < size) {
+-    if (g_upload) context.device->DestroyDeferred(g_upload);
++  Upload slot;
++  if (!g_uploads.empty() && g_uploads.front().submission <= context.device->CompletedSubmission()) {
++    slot = g_uploads.front();
++    g_uploads.pop_front();
++  }
++  if (slot.size != size) {
++    if (slot.buffer) context.device->DestroyDeferred(slot.buffer);
+     nrhi::BufferDesc desc;
+     desc.size = size;
+     desc.heap = nrhi::HeapKind::kUpload;
+     desc.bind_class = nrhi::BufferBindClass::kCopySrc;
+-    g_upload = context.device->CreateBuffer(desc);
+-    g_upload_size = size;
++    slot.buffer = context.device->CreateBuffer(desc);
++    if (!slot.buffer) return false;
++    slot.size = size;
++  }
++  auto* dst = static_cast<uint8_t*>(context.device->Map(slot.buffer));
++  if (!dst) {
++    context.device->DestroyDeferred(slot.buffer);
++    return false;
+   }
+-  auto* dst = static_cast<uint8_t*>(context.device->Map(g_upload));
+   for (uint32_t y = 0; y < height; ++y) {
+     std::memcpy(dst + size_t(y) * row_pitch, &g_frame.pixels[size_t(y) * g_frame.width], width * 4);
+   }
+-  context.device->Unmap(g_upload);
+-  const nrhi::ResourceState initial = g_written_outputs.insert(context.guest_output).second
+-                                          ? nrhi::ResourceState::kCommon
+-                                          : nrhi::ResourceState::kGuestOutput;
+-  context.cmd->Barrier(context.guest_output, initial, nrhi::ResourceState::kCopyDest);
++  context.device->Unmap(slot.buffer);
++  // D3D12 creates resized images in kGuestOutput; Vulkan tracks its
++  // first-use UNDEFINED layout internally. Wrapper addresses are reusable.
++  context.cmd->Barrier(context.guest_output, nrhi::ResourceState::kGuestOutput, nrhi::ResourceState::kCopyDest);
+   context.cmd->FlushBarriers();
+-  context.cmd->CopyBufferToTexture(context.guest_output, 0, 0, g_upload, 0, row_pitch, width, height, 1);
++  context.cmd->CopyBufferToTexture(context.guest_output, 0, 0, slot.buffer, 0, row_pitch, width, height, 1);
++  slot.submission = context.device->CurrentSubmission();
++  g_uploads.push_back(slot);
+   context.cmd->Barrier(context.guest_output, nrhi::ResourceState::kCopyDest, nrhi::ResourceState::kGuestOutput);
+   context.cmd->FlushBarriers();
+@@ -379,6 +399,12 @@ bool g_present = false;
+ void QueuePresentFrame(const uint32_t* pixels, uint32_t width, uint32_t height,
+                        std::chrono::steady_clock::time_point swap_time) {
+-  if (g_set_output_size) g_set_output_size(width, height);
+   std::lock_guard<std::mutex> lock(g_frame_mutex);
++  // Reconfigure at a completed frame, never at the time of a settings edit.
++  if (!g_pending_frames.empty() && (g_pending_frames.front().width != width ||
++                                    g_pending_frames.front().height != height)) {
++    g_frames_dropped += uint32_t(g_pending_frames.size());
++    g_pending_frames.clear();
++  }
++  if (g_set_output_size) g_set_output_size(width, height);
+   if (g_pending_frames.size() >= kMaxPendingFrames) {
+     g_pending_frames.pop_front();
+diff --git a/orig/renderer.cpp b/scale/renderer.cpp
+index 974233a..0fb313b 100644
+--- a/orig/renderer.cpp
++++ b/scale/renderer.cpp
+@@ -445,4 +445,21 @@ void Renderer::BeginFrame() {
+     render_wide_ = requested_wide_;
+     last_color_ = last_depth_ = nullptr;
++    // Drop only surfaces affected by this change. Keep their views,
++    // framebuffers and descriptors alive until this frame's fence signals.
++    std::fill(edram_owners_.begin(), edram_owners_.end(), nullptr);
++    for (auto it = surfaces_.begin(); it != surfaces_.end();) {
++      Texture& old = it->second;
++      const uint32_t pitch = uint32_t(it->first >> 16) & 0x3FFF;
++      const float scale = SurfaceScale(pitch);
++      if (old.scale == scale && old.scale_x == scale * SurfaceWide(pitch)) {
++        ++it;
++        continue;
++      }
++      RetireResolved(old);
++      if (old.index) retired_slots_.emplace_back(1, old.index);
++      if (old.stencil_view) retired_views_.push_back(std::move(old.stencil_view));
++      if (old.stencil_index) retired_slots_.emplace_back(1, old.stencil_index);
++      it = surfaces_.erase(it);
++    }
+   }
+   last_edram_use_ = {};
+@@ -1117,5 +1134,5 @@ void Renderer::RetireResolved(Texture& dest) {
+   // Still referenced by recorded commands: keep it until the frame ends.
+   for (auto it = framebuffers_.begin(); it != framebuffers_.end();) {
+-    if (it->first.first == dest.texture.get()) {
++    if (it->first.first == dest.texture.get() || it->first.second == dest.texture.get()) {
+       retired_framebuffers_.push_back(std::move(it->second));
+       it = framebuffers_.erase(it);
+@@ -1668,7 +1685,8 @@ void Renderer::Draw(const DrawCall& call) {
+   const float half = (state.Reg(xenos::reg::PA_SU_VTX_CNTL) & 1) ? 0.0f : 0.5f;
+   const float scaleXy = color.scale;
+-  const float ox = state.RegF(xenos::reg::PA_CL_VPORT_XOFFSET) * xScale + xOffset + half;
++  // The D3D9 offset is half a guest texel. At 3x this is 1.5 host pixels.
++  const float ox = (state.RegF(xenos::reg::PA_CL_VPORT_XOFFSET) + half) * xScale + xOffset;
+   const float sy = state.RegF(xenos::reg::PA_CL_VPORT_YSCALE) * scaleXy;
+-  const float oy = state.RegF(xenos::reg::PA_CL_VPORT_YOFFSET) * scaleXy + half;
++  const float oy = (state.RegF(xenos::reg::PA_CL_VPORT_YOFFSET) + half) * scaleXy;
+   const float sz = state.RegF(xenos::reg::PA_CL_VPORT_ZSCALE);
+   const float oz = state.RegF(xenos::reg::PA_CL_VPORT_ZOFFSET);

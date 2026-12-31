@@ -45,6 +45,25 @@ int main() {
         graphics["frame_rate_cap"].value_or(-1) != 60 ||
         !read().ends_with(bindings)) return 6;
 
+    skate1::display::Changes updates;
+    skate1::display::NativeResolution(updates, "300");
+    Save(path, updates);
+    const auto scaled = toml::parse(read());
+    if (scaled["native_gpu_render_scale"].value_or(0) != 300 ||
+        scaled["draw_resolution_scale_x"].value_or(0) != 1 ||
+        scaled["draw_resolution_scale_y"].value_or(0) != 1 ||
+        scaled["resolution_scale"].value_or(0) != 1 ||
+        !scaled["scene_msaa_off"].value_or(false)) return 7;
+    for (auto level : {"msaa", "0", "1", "2"}) {
+      updates.clear();
+      skate1::display::VulkanAntiAliasing(updates, level);
+      Save(path, updates);
+      const auto mac = toml::parse(read());
+      const bool msaa = std::string(level) == "msaa";
+      if (mac["vulkan_aa"].value_or(-1) != (msaa ? 0 : std::stoi(level)) ||
+          mac["scene_msaa_off"].value_or(msaa) == msaa || !read().ends_with(bindings)) return 8;
+    }
+
     const std::string invalid = "fullscreen = true\nbad = [\n";
     std::ofstream(path, std::ios::binary) << invalid;
     try {

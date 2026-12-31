@@ -23,6 +23,11 @@ void PublishNativeGamma(const void* table) {
 }
 }  // namespace rex::graphics
 
+extern "C" REX_GPU_PLUGIN_EXPORT void rex_gpu_set_native_guest_output_size(
+    uint32_t width, uint32_t height) {
+  rex::graphics::SetNativeGuestOutputSize(width, height);
+}
+
 extern "C" REX_GPU_PLUGIN_EXPORT bool rex_gpu_get_native_gamma_ramp(uint32_t* entries) {
   std::lock_guard lock(gamma_mutex);
   if (!have_gamma || !entries) return false;

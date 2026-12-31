@@ -86,14 +86,20 @@ class ResolutionTests(unittest.TestCase):
             resolution.apply(self.path, "4k")
         self.assertFalse(self.path.exists())
 
-    def test_native_presenter_stays_at_720p(self):
-        self.write("native_gpu = true\nnative_gpu_present = true\n")
-        before = self.path.read_bytes()
-        with self.assertRaisesRegex(ValueError, "Xenos"):
-            resolution.apply(self.path, "1440p")
-        self.assertEqual(self.path.read_bytes(), before)
-        resolution.apply(self.path, "720p")
-        self.assertTrue(self.load()["native_gpu_present"])
+    def test_native_scales_scene_once(self):
+        self.write("native_gpu = true\nnative_gpu_present = true\nresolution_scale = 3\n"
+                   "scene_msaa_off = false\nnative_aa = 2\n")
+        for preset, percent in (("4k", 300), ("1080p", 150), ("1440p", 200), ("720p", 100)):
+            resolution.apply(self.path, preset, "keep")
+            self.assertEqual(self.load(), dict(native_gpu=True, native_gpu_present=True,
+                draw_resolution_scale_x=1, draw_resolution_scale_y=1, resolution_scale=1,
+                scene_msaa_off=True, native_aa=2, native_gpu_render_scale=percent))
+
+    def test_xenos_rejects_fractional_scale(self):
+        self.write("native_gpu = false\n")
+        with self.assertRaisesRegex(ValueError, "Native"):
+            resolution.apply(self.path, "1080p")
+        self.assertEqual(self.load(), dict(native_gpu=False))
 
     def test_display_parser(self):
         self.assertEqual(resolution.parse_display("2560x1440"), (2560, 1440))

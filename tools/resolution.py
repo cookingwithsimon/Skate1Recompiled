@@ -1,7 +1,7 @@
 """Choose a render resolution in an existing skate1.toml. Close the game first.
 
-Skate 1 always draws a 1280x720 frame. The SDK can render it at a whole-number
-scale: 1440p is 2x and 4k is 3x. Comments and all other settings are kept.
+Xenos uses whole-number multiples of 1280x720. Native also supports 1080p.
+Comments and unrelated settings are kept.
 Requires Python 3.11+.
 """
 import argparse
@@ -11,7 +11,7 @@ import re
 import tempfile
 import tomllib
 
-PRESETS = {"720p": 1, "1440p": 2, "4k": 3}
+PRESETS = {"720p": 1, "1080p": 1.5, "1440p": 2, "4k": 3}
 SCALE_KEYS = ("draw_resolution_scale_x", "draw_resolution_scale_y")
 
 
@@ -30,13 +30,17 @@ def parse_display(value):
 def plan(settings, preset, display=None):
     """Return the settings to change. None removes a key."""
     scale = PRESETS[preset]
-    if scale > 1 and settings.get("native_gpu") and settings.get("native_gpu_present"):
-        raise ValueError("Select Xenos in Graphics and restart before using a higher resolution")
-    changes = dict.fromkeys(SCALE_KEYS, scale)
+    native = settings.get("native_gpu") and settings.get("native_gpu_present")
+    if not native and preset == "1080p":
+        raise ValueError("1080p requires Native rendering. Use 1440p to downsample on Xenos.")
+    sdk_scale = 1 if native else scale
+    changes = dict.fromkeys(SCALE_KEYS, sdk_scale)
+    if native:
+        changes.update(native_gpu_render_scale=int(scale * 100), scene_msaa_off=True)
     # The SDK treats its default of 2 as unset, so a stale shared value of 3
     # would otherwise override a 2x preset.
     if "resolution_scale" in settings:
-        changes["resolution_scale"] = scale
+        changes["resolution_scale"] = sdk_scale
     if display is None:
         display = "window" if scale == 1 else "fullscreen"
     if display == "keep":
@@ -119,7 +123,7 @@ def main():
     except (OSError, ValueError) as error:
         parser.error(str(error))
     scale = PRESETS[args.preset]
-    print(f"{args.preset}: {scale}x, {1280 * scale}x{720 * scale} render"
+    print(f"{args.preset}: {scale}x, {int(1280 * scale)}x{int(720 * scale)} render"
           f"{' (dry run)' if args.dry_run else ''}")
     for key, value in changed.items():
         print(f"  {key}: " + ("removed" if value is None else str(value).lower()))

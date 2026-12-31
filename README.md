@@ -70,9 +70,9 @@ The overlay captures game controls. The simulation continues underneath,
 so open the game's pause screen first if needed.
 
 Builds with the [experimental native renderer](src/native_gpu/README.md)
-also have a Renderer row in Graphics. Leave **Xenos** selected for higher
-resolutions. To try **Native (beta)**, set 1280 x 720 and turn MSAA off,
-apply the changes and restart. In Native mode the Graphics page offers
+also have a Renderer row in Graphics. Select **Native (beta)** on Windows
+or Linux, apply and restart. The switch carries over the selected resolution
+and turns off scene MSAA. In Native mode the Graphics page offers
 edge smoothing (Off, Low or High) and a brightness adjustment. The
 default 100% uses the game's display gamma. Both settings apply live.
 
@@ -83,8 +83,10 @@ limit resumes when the skating camera updates again. A custom limit below
 
 ### Higher resolutions
 
-The default is the original 1280x720. Use Display in Settings or, with the game
-closed, point this tool at the `skate1.toml` beside `skate1.exe` (Python 3.11+):
+The default is the original 1280x720. Use **Display → Render resolution**
+to switch live in Native mode. Xenos resolution changes require a restart.
+You can also close the game and run the Python 3.11+ tool against the
+`skate1.toml` beside the executable.
 
 ```bat
 python tools\resolution.py 1440p path\to\skate1.toml
@@ -95,11 +97,12 @@ python tools\resolution.py 720p path\to\skate1.toml
 | Preset | Render scale | Default display |
 |---|---|---|
 | `720p` | 1x, 1280x720 | 1280x720 window |
+| `1080p` (Native only) | 1.5x, 1920x1080 | borderless fullscreen |
 | `1440p` | 2x, 2560x1440 | borderless fullscreen |
 | `4k` | 3x, 3840x2160 | borderless fullscreen |
 
-The game's frame is fixed at 720p, so only whole multiples are available. On a
-1080p screen, `1440p` is scaled down to fit. Fullscreen uses the desktop
+Xenos renders at whole multiples of 720p. On a 1080p screen, `1440p`
+is scaled down to fit. Fullscreen uses the desktop
 resolution, and a preset above it gives smoother edges at a higher GPU cost.
 
 Add `--display window` for a 1280x720 window, `--display 1920x1080` for another
@@ -118,8 +121,19 @@ with `-DREXSDK_DIR=<path>`.
 ### macOS (Apple Silicon)
 
 The Mac port uses Vulkan through MoltenVK on ARM64. The SDK accepts Apple
-Clang 16 or later. The presets below use Homebrew LLVM. The latest integration
-changes still need an Apple Silicon gameplay test.
+Clang 16 or later. The presets below use Homebrew LLVM.
+
+For an M4 Pro, start with 720p and a 30 FPS limit. Fresh Mac installs use
+**Graphics → Anti-aliasing → High**. Low and High smooth edges during
+presentation while keeping the scene single-sampled. Selecting 4x MSAA
+instead replays the scene in three bands and can be much slower.
+Existing configs are preserved. To enable High manually, set
+`scene_msaa_off = true` and `vulkan_aa = 2` (Low is 1, Off is 0).
+If you previously set `swap_post_effect` to FXAA, choose `'none'` and restart.
+With High active, the log contains `Vulkan edge AA active (level 2)`.
+On Mac, new Vulkan pipelines can compile in parallel before each submission.
+See the [Mac test steps](PLAYTEST.md#mac-frame-timing-and-anti-aliasing)
+for timing comparisons and the switch to disable parallel compilation.
 
 ```sh
 brew install llvm cmake ninja python
@@ -153,7 +167,7 @@ or set `game_data_root` to its absolute path.
 ## SDK
 
 The integration branch keeps the submodule at `a667bdbd`. The setup command
-applies [the SDK changes](patches/rexglue-0.10-skate1.patch) locally. Git will
+applies [the SDK patches](patches/) locally. Git will
 report a modified submodule after setup. Running the command again is safe.
 
 `third_party/rexglue-sdk` is upstream rexglue-sdk v0.10.0 with the rexglue-skate3

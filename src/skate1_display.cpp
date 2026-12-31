@@ -110,18 +110,30 @@ class DisplayMenu final : public ui::ImGuiDialog {
     for (int fov = 40; fov <= 110; fov += 5)
       pages_[1].back().choices.push_back(
           {std::to_string(fov), std::to_string(fov) + " deg"});
+    // Vulkan is the only Xenos backend on macOS and Linux.
+#if defined(_WIN32)
+    const bool vulkan = cvar::GetFlagByName("gpu_backend") == "vulkan";
+#else
+    constexpr bool vulkan = true;
+#endif
+    if (vulkan) {
+      pages_[1][0] = {"vulkan_aa", "Anti-aliasing",
+                      "Low and High smooth edges in one pass. 4x MSAA costs more.",
+                      {{"0", "Off"}, {"1", "Low"}, {"2", "High"}, {"msaa", "4x MSAA"}}};
+    }
 #ifdef SKATE1_NATIVE_GPU
     pages_[1].push_back(
         {"native_gpu",
          "Renderer",
-         "Experimental Vulkan rendering requires 720p and MSAA off.",
+         "Native uses Vulkan and replaces MSAA with edge smoothing.",
          {{"false", "Xenos"}, {"true", "Native (beta)"}},
          true});
     if (cvar::Query<bool>("native_gpu_present") &&
         cvar::Query<bool>("native_gpu")) {
-      // The native presenter currently has a fixed 720p surface. Filtering
-      // and MSAA in this menu only affect the original Xenos path.
-      pages_[0].erase(pages_[0].begin() + 1);
+      pages_[0][1] = {"native_gpu_render_scale", "Render resolution",
+                      "Set native scene detail. Higher resolutions use more GPU memory.",
+                      {{"100", "1280 x 720"}, {"150", "1920 x 1080"},
+                       {"200", "2560 x 1440"}, {"300", "3840 x 2160"}}};
       pages_[1][0] = {"native_aa", "Anti-aliasing",
                       "Smooth jagged edges in the final image.",
                       {{"0", "Off"}, {"1", "Low"}, {"2", "High"}}};
@@ -143,6 +155,15 @@ class DisplayMenu final : public ui::ImGuiDialog {
     for (auto& page : pages_)
       for (auto& row : page) {
         string value = cvar::GetFlagByName(row.name);
+        if (row.name == "vulkan_aa") {
+          if (!cvar::Query<bool>("scene_msaa_off")) value = "msaa";
+          const auto effect = config["swap_post_effect"].value_or(
+              cvar::GetFlagByName("swap_post_effect"));
+          if (effect == "fxaa" || effect == "fxaa_extreme") {
+            value = effect;
+            row.choices.push_back({effect, "FXAA (custom)"});
+          }
+        }
         if (row.name == "fullscreen") value = fullscreen ? "true" : "false";
         if (row.name == "skate1_field_of_view")
           value =
@@ -173,17 +194,6 @@ class DisplayMenu final : public ui::ImGuiDialog {
   void Apply() {
     Changes updates;
     bool restart = false;
-#ifdef SKATE1_NATIVE_GPU
-    const auto& renderer = pages_[1].back();
-    if (renderer.choices[renderer.index].value == "true" &&
-        pages_[1].front().name == "scene_msaa_off" &&
-        (pages_[0][1].choices[pages_[0][1].index].value != "1" ||
-         pages_[1][0].choices[pages_[1][0].index].value != "true")) {
-      status_ =
-          "For native rendering, select 1280 x 720 and turn anti-aliasing off.";
-      return;
-    }
-#endif
     for (auto& page : pages_)
       for (auto& row : page) {
         if (row.saved == row.index) continue;
@@ -191,6 +201,15 @@ class DisplayMenu final : public ui::ImGuiDialog {
         updates[row.name] =
             row.name == "gpu_backend" ? "'" + value + "'" : value;
         if (row.name == "skate1_field_of_view") updates[row.name] += ".0";
+        if (row.name == "vulkan_aa") {
+          skate1::display::VulkanAntiAliasing(updates, value);
+          if (cvar::GetFlagByName("swap_post_effect") != "none") {
+            updates["swap_post_effect"] = "'none'";
+            restart = true;
+          }
+        }
+        if (row.name == "native_gpu_render_scale")
+          skate1::display::NativeResolution(updates, value);
         if (row.name == "draw_resolution_scale_x") {
           updates["draw_resolution_scale_y"] = value;
           updates["resolution_scale"] = value;
@@ -201,6 +220,22 @@ class DisplayMenu final : public ui::ImGuiDialog {
         restart |= row.restart;
       }
     if (updates.empty()) return;
+#ifdef SKATE1_NATIVE_GPU
+    const auto& renderer = pages_[1].back();
+    const auto& resolution = pages_[0][1];
+    if (renderer.choices[renderer.index].value == "true" &&
+        resolution.name == "draw_resolution_scale_x" &&
+        (updates.contains("native_gpu") || updates.contains("draw_resolution_scale_x") ||
+         updates.contains("scene_msaa_off"))) {
+      const auto& scale = resolution.choices[resolution.index].value;
+      if (scale != "1" && scale != "2" && scale != "3") {
+        status_ = "Select a standard render resolution before switching to Native.";
+        return;
+      }
+      skate1::display::NativeResolution(updates, scale + "00");
+      restart = true;
+    }
+#endif
     try {
       skate1::display::Save(path_, updates);
     } catch (const std::exception& e) {
@@ -211,8 +246,13 @@ class DisplayMenu final : public ui::ImGuiDialog {
     for (auto& page : pages_)
       for (auto& row : page) {
         if (row.saved == row.index) continue;
+        if (row.name == "vulkan_aa") {
+          if (!cvar::SetFlagByName("scene_msaa_off", updates.at("scene_msaa_off")))
+            restart = true;
+          if (row.choices.back().value.starts_with("fxaa")) row.choices.pop_back();
+        }
         if (!row.restart &&
-            !cvar::SetFlagByName(row.name, row.choices[row.index].value))
+            !cvar::SetFlagByName(row.name, updates.at(row.name)))
           restart = true;
         row.saved = row.index;
       }

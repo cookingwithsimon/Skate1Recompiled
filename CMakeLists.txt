@@ -54,6 +54,8 @@ else()
         target_link_libraries(skate1_macos_smoke PRIVATE rex::runtime)
         rexglue_configure_target(skate1_macos_smoke GPU_PLUGINS xenos)
         skate1_macos_config(skate1_macos_smoke)
+        add_executable(display_config_test tests/display_config_test.cpp)
+        target_include_directories(display_config_test PRIVATE src "${REXSDK_DIR}/thirdparty/tomlplusplus/include")
         add_executable(photo_readback_test tests/photo_readback_test.cpp)
         target_sources(unit_tests PRIVATE tests/skate1_hooks_test.cpp
             src/skate1_intro_fx.cpp src/skate1_ultrawide.cpp)

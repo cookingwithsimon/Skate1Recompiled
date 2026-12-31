@@ -10,6 +10,21 @@
 namespace skate1::display {
 using Changes = std::map<std::string, std::string>;
 
+// The native renderer scales its own surfaces. Scaling Xenos as well would
+// allocate a second set of enlarged render targets for the fallback path.
+inline void NativeResolution(Changes& changes, const std::string& percent) {
+  changes["native_gpu_render_scale"] = percent;
+  changes["draw_resolution_scale_x"] = changes["draw_resolution_scale_y"] =
+      changes["resolution_scale"] = "1";
+  changes["scene_msaa_off"] = "true";
+}
+
+inline void VulkanAntiAliasing(Changes& changes, const std::string& choice) {
+  const bool msaa = choice == "msaa";
+  changes["scene_msaa_off"] = msaa ? "false" : "true";
+  changes["vulkan_aa"] = msaa ? "0" : choice;
+}
+
 // Only replace top-level values. Verify the entire document before replacing
 // the file so unusual TOML, comments, controller bindings and paths survive.
 inline void Save(const std::filesystem::path& path, const Changes& changes) {

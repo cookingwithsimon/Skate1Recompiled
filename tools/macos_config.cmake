@@ -7,5 +7,7 @@ if(NOT EXISTS "${DEST}")
     file(READ "${CMAKE_CURRENT_LIST_DIR}/../config/skate1.runtime.toml" config)
     # The Mac runtime only registers the Vulkan backend.
     string(REGEX REPLACE "(^|\n)[ \t]*d3d12_[^\n]*" "" config "${config}")
+    # Use single-pass scene rendering with lightweight edge smoothing on MoltenVK.
+    string(REPLACE "scene_msaa_off = false" "scene_msaa_off = true\nvulkan_aa = 2" config "${config}")
     file(WRITE "${DEST}" "${config}")
 endif()

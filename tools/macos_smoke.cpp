@@ -3,6 +3,7 @@
 #include <cstdio>
 #include <memory>
 
+#include <rex/cvar.h>
 #include <rex/filesystem.h>
 #include <rex/platform/dynlib.h>
 #include <rex/system/gpu_plugin.h>
@@ -30,6 +31,11 @@ class SmokeApp final : public rex::ui::WindowedApp {
     }
     if (!rex::system::LoadGpuPlugin("xenos", "vulkan")) {
       std::fputs("Cannot create Xenos Vulkan graphics system\n", stderr);
+      return false;
+    }
+    if (rex::cvar::GetFlagByName("vulkan_aa") != "2" ||
+        !rex::cvar::Query<bool>("vulkan_parallel_pipeline_creation")) {
+      std::fputs("Missing Mac Vulkan AA or parallel pipeline defaults\n", stderr);
       return false;
     }
     app_context().QuitFromUIThread();
